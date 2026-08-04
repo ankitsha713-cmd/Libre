@@ -3,12 +3,19 @@ const fs = require('fs').promises;
 const express = require('express');
 const { logger } = require('@librechat/data-schemas');
 const {
+  getSafeErrorMetadata,
   shouldUseUploadSse,
   startUploadSseStream,
   resolveUploadErrorMessage,
   verifyAgentUploadPermission,
+  inspectContent,
+  extractFileContent,
+  hasActiveFilePolicy,
+  contentFilterBlockResponse,
+  contentFilterUninspectableResponse,
+  getBlockedUninspectableFileField,
 } = require('@librechat/api');
-const { isAssistantsEndpoint } = require('librechat-data-provider');
+const { isAssistantsEndpoint, hasActivePiiPatterns } = require('librechat-data-provider');
 const {
   processAgentFileUpload,
   processImageFile,
@@ -35,6 +42,20 @@ router.post('/', async (req, res) => {
   try {
     filterFile({ req, image: true });
 
+    const contentFinding = inspectContent(extractFileContent({ name: req.file?.originalname }), {
+      filters: req.config?.filters,
+    });
+    if (contentFinding != null) {
+      return res.status(400).json(contentFilterBlockResponse(contentFinding));
+    }
+    const uninspectableField = getBlockedUninspectableFileField(req.config?.filters, [
+      'content',
+      'extracted_text',
+    ]);
+    if (uninspectableField != null) {
+      return res.status(400).json(contentFilterUninspectableResponse(uninspectableField));
+    }
+
     metadata.temp_file_id = metadata.file_id;
     metadata.file_id = req.file_id;
 
@@ -57,9 +78,16 @@ router.post('/', async (req, res) => {
     await processImageFile({ req, res, metadata, sseStream });
   } catch (error) {
     // TODO: delete remote file if it exists
-    logger.error('[/files/images] Error processing file:', error);
+    logger.error('[/files/images] Error processing file:', getSafeErrorMetadata(error));
 
-    const message = resolveUploadErrorMessage(error);
+    const contentProtectionActive =
+      hasActiveFilePolicy(req.config?.filters) ||
+      hasActivePiiPatterns(req.config?.messageFilter?.pii);
+    const message = resolveUploadErrorMessage(
+      error,
+      'Error processing file',
+      contentProtectionActive,
+    );
 
     try {
       const filepath = path.join(
@@ -68,8 +96,8 @@ router.post('/', async (req, res) => {
         path.basename(req.file.filename),
       );
       await fs.unlink(filepath);
-    } catch (error) {
-      logger.error('[/files/images] Error deleting file:', error);
+    } catch (cleanupError) {
+      logger.error('[/files/images] Error deleting file:', getSafeErrorMetadata(cleanupError));
     }
     if (sseStream) {
       sseStream.sendError({

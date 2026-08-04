@@ -1,10 +1,17 @@
 const express = require('express');
 const { nanoid } = require('nanoid');
 const { logger } = require('@librechat/data-schemas');
-const { isActionDomainAllowed, validateActionOAuthMetadata } = require('@librechat/api');
+const {
+  isActionDomainAllowed,
+  inspectContentWithTraversal,
+  extractAssistantActionContent,
+  validateActionOAuthMetadata,
+  contentFilterBlockResponse,
+} = require('@librechat/api');
 const { actionDelimiter, EModelEndpoint, removeNullishValues } = require('librechat-data-provider');
 const {
   legacyDomainEncode,
+  decryptMetadata,
   encryptMetadata,
   domainParser,
 } = require('~/server/services/ActionService');
@@ -12,6 +19,22 @@ const { getOpenAIClient } = require('~/server/controllers/assistants/helpers');
 const db = require('~/models');
 
 const router = express.Router();
+
+function blockFilteredActionProjection(req, res, action) {
+  const { finding, traversalError } = inspectContentWithTraversal(
+    () => extractAssistantActionContent(action),
+    { filters: req.config?.filters },
+  );
+  if (finding != null) {
+    res.status(400).json(contentFilterBlockResponse(finding));
+    return true;
+  }
+  if (traversalError != null) {
+    res.status(traversalError.statusCode).json(traversalError.body);
+    return true;
+  }
+  return false;
+}
 
 /**
  * Adds or updates actions for a specific assistant.
@@ -31,6 +54,10 @@ router.post('/:assistant_id', async (req, res) => {
     const { functions, action_id: _action_id, metadata: _metadata } = req.body;
     if (!functions.length) {
       return res.status(400).json({ message: 'No functions provided' });
+    }
+
+    if (blockFilteredActionProjection(req, res, { functions, metadata: _metadata })) {
+      return;
     }
 
     let metadata = await encryptMetadata(removeNullishValues(_metadata, true));
@@ -118,6 +145,15 @@ router.post('/:assistant_id', async (req, res) => {
           },
         })),
       );
+
+    if (
+      blockFilteredActionProjection(req, res, {
+        functions: tools,
+        metadata: await decryptMetadata(metadata),
+      })
+    ) {
+      return;
+    }
 
     let updatedAssistant = await openai.beta.assistants.update(assistant_id, { tools });
     const promises = [];

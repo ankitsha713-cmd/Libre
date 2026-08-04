@@ -3,6 +3,7 @@ const express = require('express');
 const { logger, SystemCapabilities } = require('@librechat/data-schemas');
 const {
   logAxiosError,
+  getSafeErrorMetadata,
   getApprovalTtlMs,
   refreshS3FileUrls,
   handleFilesUsageRequest,
@@ -10,6 +11,17 @@ const {
   startUploadSseStream,
   resolveUploadErrorMessage,
   verifyAgentUploadPermission,
+  isContentFilterError,
+  inspectContent,
+  extractFileContent,
+  isBinaryBuffer,
+  hasActiveFilePolicy,
+  hasActiveFileFieldPolicy,
+  contentFilterBlockResponse,
+  contentFilterUninspectableResponse,
+  getBlockedUninspectableFileField,
+  canInspectUploadExtractedTextAfterProcessing,
+  canInspectUploadTranscriptAfterProcessing,
 } = require('@librechat/api');
 const {
   Time,
@@ -22,6 +34,8 @@ const {
   PermissionBits,
   checkOpenAIStorage,
   isAssistantsEndpoint,
+  hasActivePiiPatterns,
+  mergeFileConfig,
 } = require('librechat-data-provider');
 const {
   filterFile,
@@ -50,6 +64,20 @@ const AGENT_TOOL_RESOURCE_KEYS = new Set([
 
 const isAgentToolResourceKey = (toolResource) =>
   typeof toolResource === 'string' && AGENT_TOOL_RESOURCE_KEYS.has(toolResource);
+
+const TEXT_UPLOAD_MIME_TYPES = new Set([
+  'application/json',
+  'application/javascript',
+  'application/sql',
+  'application/xml',
+  'application/x-yaml',
+  'application/yaml',
+]);
+const MAX_FILTERABLE_TEXT_BYTES = 15 * 1024 * 1024;
+
+const isTextUpload = (file) =>
+  typeof file?.mimetype === 'string' &&
+  (file.mimetype.startsWith('text/') || TEXT_UPLOAD_MIME_TYPES.has(file.mimetype));
 
 router.get('/', async (req, res) => {
   try {
@@ -652,6 +680,83 @@ router.post('/', async (req, res) => {
   try {
     filterFile({ req });
 
+    const submittedFile = { name: req.file?.originalname };
+    const filters = req.config?.filters;
+    const inspectRawContent = hasActiveFileFieldPolicy(filters, ['content']);
+    const inspectExtractedText = hasActiveFileFieldPolicy(filters, ['extracted_text']);
+    const inspectTranscript = hasActiveFileFieldPolicy(filters, ['transcript']);
+    const canInspectExtractedTextAfterProcessing =
+      inspectExtractedText && typeof req.file?.mimetype === 'string'
+        ? canInspectUploadExtractedTextAfterProcessing({
+            endpoint: metadata.endpoint,
+            toolResource: metadata.tool_resource,
+            mimeType: req.file.mimetype,
+            fileConfig: mergeFileConfig(req.config?.fileConfig),
+            ocrConfigured: req.config?.ocr != null,
+            ragConfigured: !!process.env.RAG_API_URL,
+          })
+        : false;
+    if (inspectTranscript && typeof req.file?.mimetype === 'string') {
+      const fileConfig = mergeFileConfig(req.config?.fileConfig);
+      const shouldTranscribe = fileConfig.checkType(
+        req.file.mimetype,
+        fileConfig.stt?.supportedMimeTypes || [],
+      );
+      const canInspectAfterProcessing = canInspectUploadTranscriptAfterProcessing({
+        endpoint: metadata.endpoint,
+        toolResource: metadata.tool_resource,
+        sttSupported: shouldTranscribe,
+      });
+      if (shouldTranscribe && !canInspectAfterProcessing) {
+        const uninspectableField = getBlockedUninspectableFileField(filters, ['transcript']);
+        if (uninspectableField != null) {
+          return res.status(400).json(contentFilterUninspectableResponse(uninspectableField));
+        }
+      }
+    }
+    if ((inspectRawContent || inspectExtractedText) && typeof req.file?.path === 'string') {
+      const uninspectableField = getBlockedUninspectableFileField(filters, [
+        'content',
+        'extracted_text',
+      ]);
+      const deferExtractedTextFailClose =
+        uninspectableField === 'extracted_text' && canInspectExtractedTextAfterProcessing;
+      if (req.file.size > MAX_FILTERABLE_TEXT_BYTES) {
+        if (uninspectableField != null && isTextUpload(req.file)) {
+          return res.status(413).json({
+            error: 'content_filter_input_too_large',
+            message: 'Text file exceeds the 15 MB content inspection limit.',
+            source: 'file',
+            field: inspectRawContent ? 'content' : 'extracted_text',
+          });
+        }
+        if (uninspectableField != null && !deferExtractedTextFailClose) {
+          return res.status(400).json(contentFilterUninspectableResponse(uninspectableField));
+        }
+      } else {
+        const buffer = await fs.readFile(req.file.path);
+        if (isBinaryBuffer(buffer)) {
+          if (uninspectableField != null && !deferExtractedTextFailClose) {
+            return res.status(400).json(contentFilterUninspectableResponse(uninspectableField));
+          }
+        } else {
+          const text = buffer.toString('utf8');
+          if (inspectRawContent) {
+            submittedFile.content = text;
+          }
+          if (inspectExtractedText) {
+            submittedFile.extractedText = text;
+          }
+        }
+      }
+    }
+    const contentFinding = inspectContent(extractFileContent(submittedFile), {
+      filters,
+    });
+    if (contentFinding != null) {
+      return res.status(400).json(contentFilterBlockResponse(contentFinding));
+    }
+
     metadata.temp_file_id = metadata.file_id;
     metadata.file_id = req.file_id;
 
@@ -664,7 +769,7 @@ router.post('/', async (req, res) => {
     try {
       skipUploadAuth = await hasCapability(req.user, SystemCapabilities.MANAGE_AGENTS);
     } catch (err) {
-      logger.warn(`[/files] capability check failed, denying bypass: ${err.message}`);
+      logger.warn('[/files] capability check failed, denying bypass:', getSafeErrorMetadata(err));
     }
 
     if (!skipUploadAuth) {
@@ -683,20 +788,44 @@ router.post('/', async (req, res) => {
     openSseStreamIfRequested();
     return await processAgentFileUpload({ req, res, metadata, sseStream });
   } catch (error) {
-    const message = resolveUploadErrorMessage(error);
-    logger.error('[/files] Error processing file:', error);
+    if (isContentFilterError(error)) {
+      if (sseStream) {
+        sseStream.sendError({
+          ...error.body,
+          code: error.statusCode,
+          temp_file_id: metadata.temp_file_id,
+          tool_resource: metadata.tool_resource,
+          display_to_user: true,
+        });
+      } else {
+        res.status(error.statusCode).json(error.body);
+      }
+      return;
+    }
+    const contentProtectionActive =
+      hasActiveFilePolicy(req.config?.filters) ||
+      hasActivePiiPatterns(req.config?.messageFilter?.pii);
+    const message = resolveUploadErrorMessage(
+      error,
+      'Error processing file',
+      contentProtectionActive,
+    );
+    logger.error('[/files] Error processing file:', getSafeErrorMetadata(error));
 
     try {
       await fs.unlink(req.file.path);
       cleanup = false;
-    } catch (error) {
-      logger.error('[/files] Error deleting file:', error);
+    } catch (cleanupError) {
+      logger.error('[/files] Error deleting file:', getSafeErrorMetadata(cleanupError));
     }
 
-    let errorStatusCode = 500;
-    if (error.userErrorStatusCode) {
-      errorStatusCode = error.userErrorStatusCode;
-    }
+    const userErrorStatusCode = error?.userErrorStatusCode;
+    const errorStatusCode =
+      Number.isInteger(userErrorStatusCode) &&
+      userErrorStatusCode >= 400 &&
+      userErrorStatusCode <= 599
+        ? userErrorStatusCode
+        : 500;
 
     if (sseStream) {
       sseStream.sendError({
@@ -714,7 +843,10 @@ router.post('/', async (req, res) => {
       try {
         await fs.unlink(req.file.path);
       } catch (error) {
-        logger.error('[/files] Error deleting file after file processing:', error);
+        logger.error(
+          '[/files] Error deleting file after file processing:',
+          getSafeErrorMetadata(error),
+        );
       }
     } else {
       logger.debug('[/files] File processing completed without cleanup');

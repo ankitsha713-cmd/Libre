@@ -14,6 +14,7 @@ const {
   resolveAgentTokenConfig,
   resolveAgentScopedSkillIds,
   resolveModelSpecSkillIds,
+  isContentFilterError,
   getAgentStartupTelemetry,
   buildAgentContextAttachmentsByAgentId,
 } = require('@librechat/api');
@@ -108,6 +109,9 @@ function createToolLoader(signal, streamId = null, definitionsOnly = false, jobC
         accessibleMcpServerNames,
       });
     } catch (error) {
+      if (isContentFilterError(error)) {
+        throw error;
+      }
       logger.error('Error loading tools for agent ' + agentId, error);
     }
   };

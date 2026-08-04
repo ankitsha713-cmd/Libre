@@ -40,7 +40,9 @@ const {
   captureResumeModelParameters,
   pickResumeContext,
   getApprovalTtlMs,
+  getAgentCheckpointer,
   isHITLEnabled,
+  isContentFilterError,
   captureAgentCheckpointGeneration,
   deleteAgentCheckpoint,
   LIBRECHAT_CHECKPOINT_NAMESPACE_KEY,
@@ -89,6 +91,12 @@ const {
   resolveYouTubeInjectionConfig,
   decrementPendingRequest,
   maybePrewarmCodeSandbox,
+  assertModelBoundContent,
+  hasModelBoundContentProtection,
+  assertResumeRuntimeContentAllowed,
+  collectReachableAgents,
+  getDynamicToolContexts,
+  getSafeErrorMetadata,
 } = require('@librechat/api');
 const {
   Run,
@@ -111,6 +119,7 @@ const {
   EModelEndpoint,
   PermissionTypes,
   AgentCapabilities,
+  hasActivePiiPatterns,
   isAgentsEndpoint,
   isEphemeralAgentId,
   removeNullishValues,
@@ -128,6 +137,17 @@ const db = require('~/models');
 const loadAgent = (params) => loadAgentFn(params, { getAgent: db.getAgent, getMCPServerTools });
 
 const MEMORY_INPUT_CHARS_PER_TOKEN = 8;
+
+function getUserFacingRequestError(baseMessage, error, appConfig) {
+  const protectionEnabled = hasModelBoundContentProtection(
+    appConfig?.filters,
+    appConfig?.messageFilter?.pii,
+  );
+  if (protectionEnabled || !error?.message) {
+    return baseMessage;
+  }
+  return `${baseMessage}: ${error.message}`;
+}
 
 class AgentClient extends BaseClient {
   constructor(options = {}) {
@@ -234,7 +254,7 @@ class AgentClient extends BaseClient {
      *  SDK-emitted indices that arrive after an injection land past it.
      *  @type {import('@librechat/api').SteerOffsetState} */
     this.steerOffsetState = { offset: 0 };
-    /** @type {(messages: BaseMessage[]) => Promise<void>} */
+    /** @type {(messages: BaseMessage[], inspectionMessages?: BaseMessage[]) => Promise<void>} */
     this.processMemory;
   }
 
@@ -277,7 +297,8 @@ class AgentClient extends BaseClient {
         }
       } catch (err) {
         logger.warn(
-          `[AgentClient] Failed to attach subagent content for tool_call ${toolCall.id}: ${err?.message ?? err}`,
+          `[AgentClient] Failed to attach subagent content for tool_call ${toolCall.id}`,
+          getSafeErrorMetadata(err),
         );
       }
     }
@@ -370,6 +391,11 @@ class AgentClient extends BaseClient {
           user: this.options.req?.user,
           item,
           getFiles: db.getFiles,
+          assertFilesAllowed: (files) =>
+            assertModelBoundContent({
+              filters: this.options.req?.config?.filters,
+              files,
+            }),
         }),
     };
     return {
@@ -964,7 +990,7 @@ class AgentClient extends BaseClient {
     } catch (error) {
       logger.error(
         '[api/server/controllers/agents/client.js #getSaveOptions] Error parsing options',
-        error,
+        getSafeErrorMetadata(error),
       );
     }
 
@@ -1029,6 +1055,8 @@ class AgentClient extends BaseClient {
     let payload;
     /** @type {number | undefined} */
     let promptTokens;
+    const modelBoundMemoryContexts = new Set();
+    const modelBoundFileContexts = new Set();
 
     /** Normalize instruction fields before applying per-run context. */
     const normalizeInstructions = (agent) => {
@@ -1037,16 +1065,62 @@ class AgentClient extends BaseClient {
       return agent;
     };
 
-    /** Collect all agents for unified processing while preserving stable/dynamic instruction fields. */
-    const allAgents = [
-      { agent: normalizeInstructions(this.options.agent), agentId: this.options.agent.id },
-      ...(this.agentConfigs?.size > 0
-        ? Array.from(this.agentConfigs.entries()).map(([agentId, agent]) => ({
-            agent: normalizeInstructions(agent),
-            agentId,
-          }))
-        : []),
+    /** Collect every reachable agent once, including nested pure subagents. */
+    const rootAgents = [
+      this.options.agent,
+      ...(this.agentConfigs?.size > 0 ? this.agentConfigs.values() : []),
     ];
+    const allAgents = collectReachableAgents(rootAgents).map((agent) => ({
+      agent: normalizeInstructions(agent),
+      agentId: agent.id,
+    }));
+    const configuredContextAttachments = this.options.agentContextAttachmentsByAgentId;
+    const contextAttachments =
+      configuredContextAttachments instanceof Map
+        ? new Map(configuredContextAttachments)
+        : new Map(Object.entries(configuredContextAttachments ?? {}));
+    for (const { agent, agentId } of allAgents) {
+      if (
+        !contextAttachments.has(agentId) &&
+        Array.isArray(agent.agentContextAttachments) &&
+        agent.agentContextAttachments.length > 0
+      ) {
+        contextAttachments.set(agentId, agent.agentContextAttachments);
+      }
+    }
+    for (const attachments of contextAttachments.values()) {
+      for (const attachment of attachments ?? []) {
+        if (attachment) {
+          modelBoundFileContexts.add(attachment);
+        }
+      }
+    }
+    const dynamicToolContexts = getDynamicToolContexts(allAgents.map(({ agent }) => agent));
+    for (const context of dynamicToolContexts) {
+      modelBoundFileContexts.add(context);
+    }
+    for (const { agent } of allAgents) {
+      for (const attachment of [
+        ...(agent.attachments ?? []),
+        ...(agent.requestAttachments ?? []),
+        ...(agent.agentContextAttachments ?? []),
+      ]) {
+        if (attachment) {
+          modelBoundFileContexts.add(attachment);
+        }
+      }
+    }
+    assertModelBoundContent({
+      filters: this.options.req.config?.filters,
+      legacyPii: this.options.req.config?.messageFilter?.pii,
+      storedMessages: this.getModelBoundStoredMessages(orderedMessages),
+      agents: allAgents.map(({ agent }) => agent),
+      files: [...modelBoundFileContexts],
+      resolvedFiles:
+        this.options.resendFiles === false
+          ? []
+          : Array.from(this.authorizedHistoricalFiles?.values?.() ?? []),
+    });
 
     /**
      * Memory authorization/loading and MCP config resolution do not depend on
@@ -1069,7 +1143,7 @@ class AgentClient extends BaseClient {
     const startAgentScopedContext = () => {
       const contextPromise = buildAgentScopedContext({
         agentIds: allAgents.map(({ agentId }) => agentId),
-        attachmentsByAgentId: this.options.agentContextAttachmentsByAgentId,
+        attachmentsByAgentId: contextAttachments,
         sharedRunAttachmentIds,
         req: this.options.req,
         tokenCountFn: (text) => countTokens(text),
@@ -1082,6 +1156,15 @@ class AgentClient extends BaseClient {
       const attachments = await this.options.attachments;
       const latestMessage = orderedMessages[orderedMessages.length - 1];
 
+      assertModelBoundContent({
+        filters: this.options.req.config?.filters,
+        files: attachments,
+      });
+      for (const attachment of attachments) {
+        if (attachment) {
+          modelBoundFileContexts.add(attachment);
+        }
+      }
       for (const fileId of collectFileIds(attachments)) {
         sharedRunAttachmentIds.add(fileId);
       }
@@ -1141,6 +1224,7 @@ class AgentClient extends BaseClient {
        * too instead of living only in the dynamic system tail.
        */
       if (message.fileContext) {
+        modelBoundFileContexts.add(message.fileContext);
         hasFileContext = true;
         prependFileContext(formattedMessage, message.fileContext);
       }
@@ -1185,6 +1269,9 @@ class AgentClient extends BaseClient {
       if (this.message_file_map && this.message_file_map[message.messageId]) {
         const attachments = this.message_file_map[message.messageId];
         for (const file of attachments) {
+          if (file) {
+            modelBoundFileContexts.add(file);
+          }
           if (file.embedded) {
             this.contextHandlers?.processFile(file);
             continue;
@@ -1257,6 +1344,15 @@ class AgentClient extends BaseClient {
         max,
         mimeType,
       });
+      /** The provider-native `fileData.fileUri` parts are injected after the
+       * earlier canonical-message preflight. Reinspect the exact transformed
+       * user payload so strict file policy cannot be skipped by a late media
+       * adapter. */
+      assertModelBoundContent({
+        filters: this.options.req.config?.filters,
+        legacyPii: this.options.req.config?.messageFilter?.pii,
+        submittedMessages: [{ role: 'user', content: latestFormatted.content }],
+      });
       /** Google rejects an unusable video with a generic `INVALID_ARGUMENT` that names no cause,
        *  so `#sendCompletion` can only attribute one by knowing this turn carried a video. */
       this.injectedYouTubeVideo = hasYouTubeVideoParts(latestFormatted.content);
@@ -1319,6 +1415,7 @@ class AgentClient extends BaseClient {
     /** Augmented prompt from RAG/context handlers */
     this.augmentedPrompt = augmentedPrompt;
     if (this.augmentedPrompt) {
+      modelBoundFileContexts.add(this.augmentedPrompt);
       sharedRunContextParts.push(this.augmentedPrompt);
     }
 
@@ -1349,9 +1446,30 @@ class AgentClient extends BaseClient {
           getFormattedMemories: db.getFormattedMemories,
         });
       } catch (error) {
-        logger.error('[AgentClient] Error loading partition memories', error);
+        logger.error('[AgentClient] Error loading partition memories', getSafeErrorMetadata(error));
         return undefined;
       }
+    };
+    const canonicalMemoryCache = new Map();
+    const getCanonicalAgentMemories = async (agent) => {
+      if (!hasActivePiiPatterns(this.options.req.config?.filters?.memories?.pii)) {
+        return undefined;
+      }
+      if (typeof db.getUserMemories !== 'function') {
+        throw new Error('Canonical memory inspection is unavailable');
+      }
+      const agentId = getMemoryAgentId(agent);
+      const cacheKey = agentId ?? '__shared__';
+      if (!canonicalMemoryCache.has(cacheKey)) {
+        canonicalMemoryCache.set(
+          cacheKey,
+          db.getUserMemories({
+            userId: this.options.req.user.id + '',
+            agentId,
+          }),
+        );
+      }
+      return canonicalMemoryCache.get(cacheKey);
     };
 
     const sharedRunContext = sharedRunContextParts.join('\n\n');
@@ -1396,6 +1514,19 @@ class AgentClient extends BaseClient {
         const agentHasMemory = agentHasInlineMemoryTools(agent);
         if (agentId === this.options.agent.id || memoryAgentEnabled || agentHasMemory) {
           const partitionMemories = await getAgentPartitionMemories(agent);
+          const canonicalMemories =
+            partitionMemories != null ? await getCanonicalAgentMemories(agent) : undefined;
+          if (canonicalMemories != null) {
+            for (const memory of canonicalMemories) {
+              modelBoundMemoryContexts.add(memory);
+            }
+          }
+          if (partitionMemories?.withoutKeys) {
+            /** Inspect the exact formatted value text that will be model-bound as
+             *  well as canonical rows. This also covers custom embedders, read
+             *  failures, and an unexpectedly empty canonical result. */
+            modelBoundMemoryContexts.add(partitionMemories.withoutKeys);
+          }
           const agentMemoryContext = buildMemoryContext(
             agentHasMemory ? partitionMemories?.withKeys : partitionMemories?.withoutKeys,
           );
@@ -1405,6 +1536,7 @@ class AgentClient extends BaseClient {
         }
         const scopedContext = agentScopedContext.get(agentId);
         if (scopedContext) {
+          modelBoundFileContexts.add(scopedContext);
           agentRunContextParts.push(scopedContext);
         }
 
@@ -1419,6 +1551,15 @@ class AgentClient extends BaseClient {
         });
       }),
     );
+    this.modelBoundMemoryContexts = [...modelBoundMemoryContexts];
+    this.modelBoundFileContexts = [...modelBoundFileContexts];
+    assertModelBoundContent({
+      filters: this.options.req.config?.filters,
+      legacyPii: this.options.req.config?.messageFilter?.pii,
+      agents: allAgents.map(({ agent }) => agent),
+      memories: this.modelBoundMemoryContexts,
+      files: this.modelBoundFileContexts,
+    });
 
     return result;
   }
@@ -1445,7 +1586,7 @@ class AgentClient extends BaseClient {
       if (error.message === 'Memory processing timeout') {
         logger.warn('[AgentClient] Memory processing timed out after 3 seconds');
       } else {
-        logger.error('[AgentClient] Error processing memory:', error);
+        logger.error('[AgentClient] Error processing memory:', getSafeErrorMetadata(error));
       }
       return;
     }
@@ -1495,7 +1636,7 @@ class AgentClient extends BaseClient {
       } catch (error) {
         logger.error(
           '[api/server/controllers/agents/client.js #useMemory] Error loading memories',
-          error,
+          getSafeErrorMetadata(error),
         );
         return;
       }
@@ -1525,7 +1666,7 @@ class AgentClient extends BaseClient {
     } catch (error) {
       logger.error(
         '[api/server/controllers/agents/client.js #useMemory] Error loading agent for memory',
-        error,
+        getSafeErrorMetadata(error),
       );
     }
 
@@ -1598,6 +1739,7 @@ class AgentClient extends BaseClient {
       userId,
       agentId: memoryAgentId,
       config,
+      filters: this.options.req.config?.filters,
       messageId,
       streamId,
       jobCreatedAt: this.jobCreatedAt,
@@ -1605,6 +1747,7 @@ class AgentClient extends BaseClient {
       memoryMethods: {
         setMemory: db.setMemory,
         deleteMemory: db.deleteMemory,
+        getUserMemories: db.getUserMemories,
         getFormattedMemories: db.getFormattedMemories,
       },
       res: this.options.res,
@@ -1623,7 +1766,7 @@ class AgentClient extends BaseClient {
     } catch (error) {
       logger.error(
         '[api/server/controllers/agents/client.js #useMemory] Error loading keyed memories',
-        error,
+        getSafeErrorMetadata(error),
       );
     }
     return { withKeys, withoutKeys };
@@ -1739,9 +1882,9 @@ class AgentClient extends BaseClient {
         });
       }
       const bufferMessage = new HumanMessage(limitedMemoryInput);
-      return await this.processMemory([bufferMessage]);
+      return await this.processMemory([bufferMessage], filteredMessages);
     } catch (error) {
-      logger.error('Memory Agent failed to process memory', error);
+      logger.error('Memory Agent failed to process memory', getSafeErrorMetadata(error));
     }
   }
 
@@ -2001,7 +2144,7 @@ class AgentClient extends BaseClient {
             sendEvent(res, { event: UsageEvents.ON_TOKEN_USAGE, data });
           }
         } catch (err) {
-          logger.warn('[AgentClient] Failed to emit subagent usage', err);
+          logger.warn('[AgentClient] Failed to emit subagent usage', getSafeErrorMetadata(err));
         }
       })();
       this.pendingSubagentEmits.push(emit);
@@ -2158,7 +2301,7 @@ class AgentClient extends BaseClient {
     } catch (err) {
       logger.warn(
         `[AgentClient] Failed to capture discovered tools for resume on ${streamId}`,
-        err?.message ?? err,
+        getSafeErrorMetadata(err),
       );
     }
 
@@ -2186,7 +2329,10 @@ class AgentClient extends BaseClient {
         await decrementPendingRequest(this.options.req?.user?.id);
         this.pendingRequestReleased = true;
       } catch (err) {
-        logger.error(`[AgentClient] Failed to release request slot on pause ${streamId}`, err);
+        logger.error(
+          `[AgentClient] Failed to release request slot on pause ${streamId}`,
+          getSafeErrorMetadata(err),
+        );
       }
     }
     await GenerationJobManager.emitChunk(
@@ -2364,10 +2510,9 @@ class AgentClient extends BaseClient {
         });
         indexTokenCountMap = primeResult.indexTokenCountMap;
         if (primeResult.inserted > 0) {
-          const manualNames = (manualSkillPrimes ?? []).map((p) => p.name);
-          const alwaysApplyNames = (alwaysApplySkillPrimes ?? []).map((p) => p.name);
           logger.debug(
-            `[AgentClient] Primed ${primeResult.inserted} skill(s) at message index ${primeResult.insertIdx} — manual: [${manualNames.join(', ')}], always-apply: [${alwaysApplyNames.join(', ')}]`,
+            `[AgentClient] Primed ${primeResult.inserted} skill(s) at message index ${primeResult.insertIdx} ` +
+              `(${manualSkillPrimes?.length ?? 0} manual, ${alwaysApplySkillPrimes?.length ?? 0} always-apply)`,
           );
         }
         if (primeResult.alwaysApplyDropped > 0) {
@@ -2376,6 +2521,18 @@ class AgentClient extends BaseClient {
           );
         }
       }
+
+      assertModelBoundContent({
+        filters: appConfig?.filters,
+        legacyPii: appConfig?.messageFilter?.pii,
+        agents: collectReachableAgents([
+          this.options.agent,
+          ...(this.agentConfigs?.values() ?? []),
+        ]),
+        skills: [...(manualSkillPrimes ?? []), ...(alwaysApplySkillPrimes ?? [])],
+        memories: this.modelBoundMemoryContexts,
+        files: this.modelBoundFileContexts,
+      });
 
       if (indexTokenCountMap && isEnabled(process.env.AGENT_DEBUG_LOGGING)) {
         const entries = Object.entries(indexTokenCountMap);
@@ -2675,12 +2832,12 @@ class AgentClient extends BaseClient {
       if (abortController.signal.aborted) {
         logger.debug(
           '[api/server/controllers/agents/client.js #sendCompletion] Operation aborted by user',
-          { conversationId: this.conversationId, name: err?.name, code: err?.code },
+          { conversationId: this.conversationId, ...getSafeErrorMetadata(err) },
         );
       } else {
         logger.error(
           '[api/server/controllers/agents/client.js #sendCompletion] Unhandled error type',
-          err,
+          getSafeErrorMetadata(err),
         );
         const videoError = resolveGoogleVideoError({
           error: err,
@@ -2691,7 +2848,11 @@ class AgentClient extends BaseClient {
           type: ContentTypes.ERROR,
           [ContentTypes.ERROR]:
             videoError ??
-            `An error occurred while processing the request${err?.message ? `: ${err.message}` : ''}`,
+            getUserFacingRequestError(
+              'An error occurred while processing the request',
+              err,
+              this.options.req.config,
+            ),
         });
       }
     } finally {
@@ -2741,7 +2902,7 @@ class AgentClient extends BaseClient {
       } catch (err) {
         logger.error(
           '[api/server/controllers/agents/client.js #chatCompletion] Error in cleanup phase',
-          err,
+          getSafeErrorMetadata(err),
         );
       }
       if (this._resolveRun) {
@@ -2787,6 +2948,7 @@ class AgentClient extends BaseClient {
    * @param {object} params
    * @param {Agents.ToolApprovalDecisionMap | { answer: string }} params.resumeValue
    * @param {Array} [params.seedContent] - content aggregated before the pause
+   * @param {Array} [params.storedMessages] - persisted user messages restored for the resume
    * @param {Array<import('@librechat/agents').RunStep>} [params.runSteps] - run steps emitted before the pause
    * @param {AbortController} [params.abortController]
    * @param {Pick<import('@langchain/langgraph').Command, 'update' | 'goto'>} [params.commandOptions]
@@ -2794,6 +2956,7 @@ class AgentClient extends BaseClient {
   async resumeCompletion({
     resumeValue,
     seedContent = [],
+    storedMessages = [],
     runSteps = [],
     abortController = null,
     commandOptions,
@@ -2844,10 +3007,60 @@ class AgentClient extends BaseClient {
       }
 
       const tokenCounter = createTokenCounter(this.getEncoding());
-      const agents = [this.options.agent];
-      if (this.agentConfigs && this.agentConfigs.size > 0) {
-        agents.push(...this.agentConfigs.values());
+      const agents = collectReachableAgents([
+        this.options.agent,
+        ...(this.agentConfigs?.size > 0 ? this.agentConfigs.values() : []),
+      ]);
+      const dynamicToolContexts = getDynamicToolContexts(agents);
+      const liveFiles = Array.isArray(this.options.attachments)
+        ? [...this.options.attachments]
+        : [];
+      const modelBoundAgentFiles = [];
+      const contextAttachmentLists =
+        this.options.agentContextAttachmentsByAgentId instanceof Map
+          ? this.options.agentContextAttachmentsByAgentId.values()
+          : Object.values(this.options.agentContextAttachmentsByAgentId ?? {});
+      for (const attachments of contextAttachmentLists) {
+        if (Array.isArray(attachments)) {
+          liveFiles.push(...attachments);
+          modelBoundAgentFiles.push(...attachments);
+        }
       }
+      for (const agent of agents) {
+        if (Array.isArray(agent?.attachments)) {
+          liveFiles.push(...agent.attachments);
+          modelBoundAgentFiles.push(...agent.attachments);
+        }
+        if (Array.isArray(agent?.requestAttachments)) {
+          liveFiles.push(...agent.requestAttachments);
+          modelBoundAgentFiles.push(...agent.requestAttachments);
+        }
+        if (Array.isArray(agent?.agentContextAttachments)) {
+          liveFiles.push(...agent.agentContextAttachments);
+          modelBoundAgentFiles.push(...agent.agentContextAttachments);
+        }
+      }
+      await assertResumeRuntimeContentAllowed(
+        {
+          appConfig,
+          conversationId: this.conversationId,
+          targetMessageId: this.parentMessageId,
+          user: this.options.req.user,
+          storedMessages,
+          seedContent,
+          resumeValue,
+          liveFiles,
+          isTemporary: this.options.req.body?.isTemporary === true,
+          checkpointNamespace: this.checkpointNamespace,
+          agents,
+          files: [...modelBoundAgentFiles, ...dynamicToolContexts],
+        },
+        {
+          getAgentCheckpointer,
+          getMessages: db.getMessages,
+          getFiles: db.getFiles,
+        },
+      );
 
       // Re-prime skill files invoked in the pre-pause segment (mirrors the normal path's
       // `primeInvokedSkills(payload)`), so an approved code/file-backed tool keeps the
@@ -2865,9 +3078,12 @@ class AgentClient extends BaseClient {
           ]);
           skillSessions = primed?.initialSessions;
         } catch (err) {
+          if (isContentFilterError(err)) {
+            throw err;
+          }
           logger.warn(
             '[api/server/controllers/agents/client.js #resumeCompletion] Failed to re-prime skill sessions',
-            err?.message ?? err,
+            getSafeErrorMetadata(err),
           );
         }
       }
@@ -2983,23 +3199,37 @@ class AgentClient extends BaseClient {
       // is meant to hide.
       this.applyHideSequentialOutputsFilter();
     } catch (err) {
+      if (isContentFilterError(err)) {
+        logger.warn(
+          '[api/server/controllers/agents/client.js #resumeCompletion] Blocked by content policy',
+          {
+            source: err?.body?.source,
+            field: err?.body?.field,
+            code: err?.code,
+          },
+        );
+        throw err;
+      }
       if (abortController.signal.aborted) {
         logger.debug(
           '[api/server/controllers/agents/client.js #resumeCompletion] Aborted by user',
           {
             conversationId: this.conversationId,
-            name: err?.name,
-            code: err?.code,
+            ...getSafeErrorMetadata(err),
           },
         );
       } else {
         logger.error(
           '[api/server/controllers/agents/client.js #resumeCompletion] Unhandled error',
-          err,
+          getSafeErrorMetadata(err),
         );
         this.contentParts.push({
           type: ContentTypes.ERROR,
-          [ContentTypes.ERROR]: `An error occurred while resuming the request${err?.message ? `: ${err.message}` : ''}`,
+          [ContentTypes.ERROR]: getUserFacingRequestError(
+            'An error occurred while resuming the request',
+            err,
+            appConfig,
+          ),
         });
       }
     } finally {
@@ -3033,7 +3263,7 @@ class AgentClient extends BaseClient {
       } catch (err) {
         logger.error(
           '[api/server/controllers/agents/client.js #resumeCompletion] Error in cleanup phase',
-          err,
+          getSafeErrorMetadata(err),
         );
       }
       if (this._resolveRun) {
@@ -3147,7 +3377,7 @@ class AgentClient extends BaseClient {
       } catch (error) {
         logger.warn(
           `[api/server/controllers/agents/client.js #titleConvo] Error getting title endpoint config for "${endpointConfig.titleEndpoint}", falling back to default`,
-          error,
+          getSafeErrorMetadata(error),
         );
         // Fall back to original provider config
         endpoint = agent.endpoint;
@@ -3304,13 +3534,16 @@ class AgentClient extends BaseClient {
       }).catch((err) => {
         logger.error(
           '[api/server/controllers/agents/client.js #titleConvo] Error recording collected usage',
-          err,
+          getSafeErrorMetadata(err),
         );
       });
 
       return sanitizeTitle(titleResult.title);
     } catch (err) {
-      logger.error('[api/server/controllers/agents/client.js #titleConvo] Error', err);
+      logger.error(
+        '[api/server/controllers/agents/client.js #titleConvo] Error',
+        getSafeErrorMetadata(err),
+      );
       return;
     }
   }
@@ -3369,7 +3602,7 @@ class AgentClient extends BaseClient {
     } catch (error) {
       logger.error(
         '[api/server/controllers/agents/client.js #recordTokenUsage] Error recording token usage',
-        error,
+        getSafeErrorMetadata(error),
       );
     }
   }

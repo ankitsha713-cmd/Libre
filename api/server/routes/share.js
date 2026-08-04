@@ -1,7 +1,10 @@
 const mongoose = require('mongoose');
 const express = require('express');
 const {
+  assertModelBoundContent,
+  assertSharedFileMetadataAllowed,
   isEnabled,
+  isContentFilterError,
   generateCheckAccess,
   grantCreationPermissions,
   ensureLinkPermissions,
@@ -12,13 +15,12 @@ const {
   updateSharedLinkPermissionsExpiration,
   isActiveExpirationDate,
   getSharedLinkExpiration,
+  createSharedLinkConfigMiddleware,
 } = require('@librechat/api');
 const {
   logger,
-  getTenantId,
   runAsSystem,
   tenantStorage,
-  SYSTEM_TENANT_ID,
   createTempChatExpirationDate,
 } = require('@librechat/data-schemas');
 const { FileSources, PermissionTypes, Permissions } = require('librechat-data-provider');
@@ -38,6 +40,7 @@ const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { cleanFileName, getContentDisposition } = require('~/server/utils/files');
 const canAccessSharedLink = require('~/server/middleware/canAccessSharedLink');
 const { forkSharedConversation } = require('~/server/utils/import/fork');
+const { assertConversationContentAllowed } = require('~/server/utils/import/importBatchBuilder');
 const { createForkLimiters } = require('~/server/middleware/limiters');
 const optionalShareFileAuth = require('~/server/middleware/optionalShareFileAuth');
 const optionalJwtAuth = require('~/server/middleware/optionalJwtAuth');
@@ -45,6 +48,7 @@ const requireJwtAuth = require('~/server/middleware/requireJwtAuth');
 const configMiddleware = require('~/server/middleware/config/app');
 const { getAppConfig } = require('~/server/services/Config/app');
 const router = express.Router();
+const sharedLinkConfigMiddleware = createSharedLinkConfigMiddleware({ getAppConfig });
 
 const checkSharedLinksAccess = generateCheckAccess({
   permissionType: PermissionTypes.SHARED_LINKS,
@@ -82,12 +86,76 @@ const runWithTenant = (tenantId, fn) =>
  * 'failed' on the next poll so the client poller terminates. */
 const PREVIEW_LAZY_SWEEP_CUTOFF_MS = 2 * 60 * 1000;
 
-const getShareStartupPayload = async () => {
-  const tenantId = getTenantId();
-  const appConfig = await getAppConfig(
-    tenantId && tenantId !== SYSTEM_TENANT_ID ? { tenantId } : { baseOnly: true },
-  );
-  return buildSharedLinkStartupPayload(appConfig);
+const omitUnsharedMessageFiles = (messages) =>
+  messages.map(({ files: _files, attachments: _attachments, ...message }) => ({
+    ...message,
+    ...(Array.isArray(message.content)
+      ? {
+          content: message.content.map((part) => {
+            if (part?.type !== 'steer' || part.files === undefined) {
+              return part;
+            }
+            const { files: _partFiles, ...rest } = part;
+            return rest;
+          }),
+        }
+      : {}),
+  }));
+
+const createShareContentPreflight = (filters, options = {}) => {
+  const legacyPii = options.legacyPii;
+  if (filters == null && legacyPii == null) {
+    return undefined;
+  }
+  return async ({ title, messages, shareId }) => {
+    const inspectSharedFileMetadata = options.sharedFileMetadata === true;
+    const inspectSharedFiles =
+      inspectSharedFileMetadata && options.sharedFileMetadataFiles !== false;
+    const snapshot = {
+      conversations: [{ title }],
+      messages:
+        options.snapshotFiles === false || inspectSharedFiles
+          ? omitUnsharedMessageFiles(messages)
+          : messages,
+    };
+    if (options.user == null) {
+      if (legacyPii == null) {
+        await assertConversationContentAllowed(filters, snapshot);
+      } else {
+        await assertConversationContentAllowed(filters, snapshot, { legacyPii });
+      }
+    } else {
+      await assertConversationContentAllowed(filters, snapshot, {
+        user: options.user,
+        getFiles,
+        ...(legacyPii == null ? {} : { legacyPii }),
+      });
+    }
+    if (!inspectSharedFileMetadata) {
+      return;
+    }
+    assertSharedFileMetadataAllowed({
+      filters,
+      messages: options.snapshotFiles === false ? omitUnsharedMessageFiles(messages) : messages,
+      shareId,
+      ...(options.sharedFileMetadataFiles === false && { includeFiles: false }),
+    });
+  };
+};
+
+const enforceSharedFileContentPolicy = (req, res, next) => {
+  try {
+    assertModelBoundContent({
+      filters: req.config?.filters,
+      files: [req.liveFile],
+    });
+    return next();
+  } catch (error) {
+    if (isContentFilterError(error)) {
+      return res.status(error.statusCode).json(error.body);
+    }
+    return next(error);
+  }
 };
 
 /**
@@ -150,15 +218,17 @@ const resolveShareFile = async (req, res, next) => {
 
     // Pin to the snapshotted version so an old link can't surface post-share content
     // after a reused file_id (e.g. code-exec same-filename outputs) is overwritten.
-    // previewRevision changes for deferred/office files; `bytes` catches other
-    // overwrites that change size, and is stable across S3 URL refresh and the
-    // pending->ready transition (which don't alter file size). Same-size content
-    // swaps remain a best-effort gap inherent to the no-byte-copy design.
+    // sourceDispatchedAt changes for every source artifact emit; previewRevision
+    // covers deferred/office generations, while `bytes` covers legacy records
+    // without either marker and stays stable across URL refresh/preview updates.
     const revisionChanged =
       (snapshot.previewRevision ?? null) !== (liveFile.previewRevision ?? null);
+    const sourceGenerationChanged =
+      snapshot.sourceDispatchedAt != null &&
+      snapshot.sourceDispatchedAt !== (liveFile.metadata?.sourceDispatchedAt ?? null);
     const bytesChanged =
       snapshot.bytes != null && liveFile.bytes != null && snapshot.bytes !== liveFile.bytes;
-    if (revisionChanged || bytesChanged) {
+    if (revisionChanged || sourceGenerationChanged || bytesChanged) {
       logger.warn(
         `[shareFileAccess] Snapshot version mismatch for file ${file_id} (share ${shareId})`,
       );
@@ -228,28 +298,39 @@ const streamSharedFile = async (req, res, file, requestedDisposition) => {
 if (allowSharedLinks) {
   const { forkIpLimiter, forkUserLimiter } = createForkLimiters();
 
-  router.get('/:shareId/config', optionalJwtAuth, canAccessSharedLink, async (_req, res) => {
-    try {
-      const payload = await getShareStartupPayload();
-      res.set('Cache-Control', 'private, no-store');
-      res.status(200).json(payload);
-    } catch (error) {
-      logger.error('Error getting shared startup config:', error);
-      res.status(500).json({ message: 'Error getting shared startup config' });
-    }
-  });
+  router.get(
+    '/:shareId/config',
+    optionalJwtAuth,
+    canAccessSharedLink,
+    sharedLinkConfigMiddleware,
+    (req, res) => {
+      try {
+        const payload = buildSharedLinkStartupPayload(req.config);
+        res.set('Cache-Control', 'private, no-store');
+        res.status(200).json(payload);
+      } catch (error) {
+        logger.error('Error getting shared startup config:', error);
+        res.status(500).json({ message: 'Error getting shared startup config' });
+      }
+    },
+  );
 
   router.get(
     '/:shareId',
     optionalJwtAuth,
     canAccessSharedLink,
-    configMiddleware,
+    sharedLinkConfigMiddleware,
     async (req, res) => {
       try {
+        const contentPreflight = createShareContentPreflight(req.config?.filters, {
+          sharedFileMetadata: true,
+          legacyPii: req.config?.messageFilter?.pii,
+        });
         const share = await getSharedMessages(req.params.shareId, req.shareResourceId, {
           // Viewer-independent: the per-link choice (stored on the share) decides
           // file inclusion; only a global env kill switch can force it off here.
           snapshotFiles: !isFileSnapshotKillSwitchActive(),
+          preflight: contentPreflight,
         });
         if (share) {
           res.set('Cache-Control', 'private, no-store');
@@ -258,6 +339,9 @@ if (allowSharedLinks) {
           res.status(404).end();
         }
       } catch (error) {
+        if (isContentFilterError(error)) {
+          return res.status(error.statusCode).json(error.body);
+        }
         logger.error('Error getting shared messages:', error);
         res.status(500).json({ message: 'Error getting shared messages' });
       }
@@ -270,6 +354,7 @@ if (allowSharedLinks) {
     forkIpLimiter,
     forkUserLimiter,
     canAccessSharedLink,
+    sharedLinkConfigMiddleware,
     async (req, res) => {
       try {
         const result = await forkSharedConversation({
@@ -282,12 +367,19 @@ if (allowSharedLinks) {
           // Viewer-independent: honor the global shared-file kill switch, matching
           // the GET share route so disabled file snapshots aren't copied into forks.
           snapshotFiles: !isFileSnapshotKillSwitchActive(),
+          sharedContentPreflight: createShareContentPreflight(req.config?.filters, {
+            sharedFileMetadata: true,
+            legacyPii: req.config?.messageFilter?.pii,
+          }),
         });
         if (!result) {
           return res.status(404).json({ message: 'Shared conversation not found' });
         }
         res.status(201).json(result);
       } catch (error) {
+        if (isContentFilterError(error)) {
+          return res.status(error.statusCode).json(error.body);
+        }
         logger.error('Error forking shared conversation:', error);
         res.status(500).json({ message: 'Error forking shared conversation' });
       }
@@ -304,8 +396,9 @@ if (allowSharedLinks) {
     optionalJwtAuth,
     optionalShareFileAuth,
     canAccessSharedLink,
-    configMiddleware,
+    sharedLinkConfigMiddleware,
     resolveShareFile,
+    enforceSharedFileContentPolicy,
     async (req, res) => {
       try {
         const { file_id } = req.params;
@@ -347,8 +440,9 @@ if (allowSharedLinks) {
     optionalJwtAuth,
     optionalShareFileAuth,
     canAccessSharedLink,
-    configMiddleware,
+    sharedLinkConfigMiddleware,
     resolveShareFile,
+    enforceSharedFileContentPolicy,
     async (req, res) => {
       try {
         await runWithTenant(req.shareFile.tenantId, () =>
@@ -369,8 +463,9 @@ if (allowSharedLinks) {
     optionalJwtAuth,
     optionalShareFileAuth,
     canAccessSharedLink,
-    configMiddleware,
+    sharedLinkConfigMiddleware,
     resolveShareFile,
+    enforceSharedFileContentPolicy,
     async (req, res) => {
       try {
         await runWithTenant(req.shareFile.tenantId, () =>
@@ -465,6 +560,13 @@ router.post(
       // Per-link opt-out: snapshot only when the feature is enabled AND the user
       // did not uncheck "share files" (body flag absent defaults to enabled).
       const snapshotFiles = isFileSnapshotEnabled(req.config) && req.body?.snapshotFiles !== false;
+      const contentPreflight = createShareContentPreflight(req.config?.filters, {
+        snapshotFiles,
+        user: req.user,
+        sharedFileMetadata: true,
+        sharedFileMetadataFiles: false,
+        legacyPii: req.config?.messageFilter?.pii,
+      });
 
       const created = await createSharedLink(
         req.user.id,
@@ -472,6 +574,7 @@ router.post(
         targetMessageId,
         expiredAt,
         snapshotFiles,
+        ...(contentPreflight == null ? [] : [contentPreflight]),
       );
       if (created) {
         await grantCreationPermissions(created._id, req.user.id, grantPublic, expiredAt);
@@ -480,6 +583,9 @@ router.post(
         res.status(404).end();
       }
     } catch (error) {
+      if (isContentFilterError(error)) {
+        return res.status(error.statusCode).json(error.body);
+      }
       logger.error('Error creating shared link:', error);
       res.status(500).json({ message: 'Error creating shared link' });
     }
@@ -506,12 +612,21 @@ router.patch('/:shareId', requireJwtAuth, configMiddleware, async (req, res) => 
       return res.status(404).end();
     }
 
+    const snapshotFiles = isFileSnapshotEnabled(req.config) && req.body?.snapshotFiles !== false;
+    const contentPreflight = createShareContentPreflight(req.config?.filters, {
+      snapshotFiles,
+      user: req.user,
+      sharedFileMetadata: true,
+      sharedFileMetadataFiles: false,
+      legacyPii: req.config?.messageFilter?.pii,
+    });
     const updatedShare = await updateSharedLink(
       req.user.id,
       req.params.shareId,
       targetMessageId,
       expiredAt,
-      isFileSnapshotEnabled(req.config) && req.body?.snapshotFiles !== false,
+      snapshotFiles,
+      ...(contentPreflight == null ? [] : [contentPreflight]),
     );
     if (updatedShare) {
       if (updatedShare._id && expiredAt !== undefined) {
@@ -522,6 +637,9 @@ router.patch('/:shareId', requireJwtAuth, configMiddleware, async (req, res) => 
       res.status(404).end();
     }
   } catch (error) {
+    if (isContentFilterError(error)) {
+      return res.status(error.statusCode).json(error.body);
+    }
     logger.error('Error updating shared link:', error);
     res.status(500).json({ message: 'Error updating shared link' });
   }
