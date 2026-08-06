@@ -3,11 +3,13 @@ import { Constants, normalizeServerName } from 'librechat-data-provider';
 import type { JsonSchemaType } from '@librechat/agents';
 import type { LCAvailableTools, LCFunctionTool, ParsedServerConfig } from './types';
 import { requiresEphemeralUserConnection } from './utils';
+import { isToolHiddenFromModel } from './apps';
 
 export interface MCPToolInput {
   name: string;
   description?: string;
   inputSchema?: JsonSchemaType;
+  _meta?: Record<string, unknown>;
 }
 
 export interface MCPToolCacheDeps {
@@ -105,6 +107,9 @@ export function createMCPToolCacheService(deps: MCPToolCacheDeps): MCPToolCacheS
        *  by the raw config name. */
       const keyServerName = normalizeServerName(serverName);
       for (const tool of tools) {
+        if (isToolHiddenFromModel(tool)) {
+          continue;
+        }
         const name = `${tool.name}${mcpDelimiter}${keyServerName}`;
         const entry: LCFunctionTool = {
           type: 'function',
