@@ -58,12 +58,31 @@ import { assertJobStoreV2 } from './jobStoreCapabilities';
  * worth of removals plus in-flight arms fit without eviction in practice.
  */
 const PREEMPT_TOMBSTONE_MAX = STEER_QUEUE_MAX_DEPTH * 2;
+
+/**
+ * Bound on the cross-replica abort publication. During a Redis outage a queued
+ * ioredis command can stay pending indefinitely, and an unbounded await here
+ * would wedge the abort path after the terminal CAS already landed.
+ */
+const ABORT_PUBLISH_TIMEOUT_MS = 5_000;
+
+/** Deterministic owner-lifecycle lease token: exactly one generation owner exists per
+ * (stream, generation), so its lease needs no contender uniqueness — and determinism
+ * is what lets the signal-time registrant (the abort path / transport ACK hook) and
+ * the owner's catch-side release agree on the same lease across processes. */
+export const USER_FINALIZATION_OWNER_LEASE = 'owner';
+/** Deterministic retention lease for an abort whose delivery is still unconfirmed;
+ * renewed by every resignal attempt, cleared when one finally leaves. */
+const USER_FINALIZATION_STOP_LEASE = 'stop';
+/** Heartbeat cadence for held leases (store TTL is five minutes). */
+const USER_FINALIZATION_RENEWAL_MS = 60_000;
 import {
   SteeringLifecycle,
   toPendingSteer,
   synthesizeAppliedSteerEvents,
 } from './SteeringLifecycle';
 import { synthesizeActivityLabelGapEvents } from '~/agents/activityLabels/wiring';
+import { withTimeout } from '~/utils';
 import { InMemoryEventTransport } from './implementations/InMemoryEventTransport';
 import { InMemoryJobStore } from './implementations/InMemoryJobStore';
 import { normalizeResumeRunStepIndices } from '~/agents/hitl/resume';
@@ -471,6 +490,10 @@ export interface TerminalJobClaim {
   readonly conversationId?: string;
   readonly status: 'complete' | 'error' | 'aborted';
   readonly error?: string;
+  /** Retain the terminal record (WITHOUT `completedAt`) instead of deleting it: a
+   *  scheduled run whose inline outcome write exhausted its retries has this job as
+   *  its only surviving evidence, and the reconciler deletes it afterward. */
+  readonly preserveForReconcile?: true;
   /** The winner must durably publish either its normal FINAL or a
    * reconciliation payload before cleanup may remove the job. */
   readonly persistencePending?: true;
@@ -677,6 +700,7 @@ class GenerationJobManagerClass {
     this._approvals = this.createApprovalLifecycle(this.jobStore);
     this._steering = new SteeringLifecycle(this.jobStore);
     this.eventTransport = options?.eventTransport ?? new InMemoryEventTransport();
+    this.installAbortAcknowledgementFence();
     this._cleanupOnComplete = options?.cleanupOnComplete ?? true;
   }
 
@@ -768,6 +792,7 @@ class GenerationJobManagerClass {
     this._approvals = this.createApprovalLifecycle(this.jobStore);
     this._steering = new SteeringLifecycle(this.jobStore);
     this.eventTransport = services.eventTransport;
+    this.installAbortAcknowledgementFence();
     this._isRedis = services.isRedis ?? false;
     /** Coalescing needs BOTH configured services to actually batch: the flush
      * capabilities are how implementations advertise it. A custom transport
@@ -1390,6 +1415,7 @@ class GenerationJobManagerClass {
   private async notifyReplacedGeneration(
     streamId: string,
     predecessorCreatedAt: number,
+    owner: { userId: string; tenantId?: string },
     predecessorConversationId?: string,
     fallbackConversationId?: string,
     replacementCreationAttemptId?: string,
@@ -1408,7 +1434,22 @@ class GenerationJobManagerClass {
     const ownsExactLocalProvider =
       localPredecessor?.createdAt === predecessorCreatedAt &&
       this.ownedJobs.get(streamId) === predecessorCreatedAt;
-    const stoppedExactLocalProvider = stopProvider && ownsExactLocalProvider;
+    let stoppedExactLocalProvider = stopProvider && ownsExactLocalProvider;
+    if (stoppedExactLocalProvider) {
+      // A LOCAL replacement abort is a delivery path like any other: the
+      // predecessor's catch persists asynchronously after this trip, so its owner
+      // lease must be held first. FAIL CLOSED by reporting the receipt undelivered —
+      // the failed-handoff retention then keeps the user fenced.
+      try {
+        await this.acquireOwnerLease(owner.userId, streamId, owner.tenantId, predecessorCreatedAt);
+      } catch (leaseError) {
+        logger.error(
+          `[GenerationJobManager] Owner lease unavailable for replaced generation ${streamId}:`,
+          leaseError,
+        );
+        stoppedExactLocalProvider = false;
+      }
+    }
     if (localPredecessor?.createdAt === predecessorCreatedAt) {
       localPredecessor.finalEvent = reconcileEvent;
       if (stopProvider) {
@@ -1542,6 +1583,7 @@ class GenerationJobManagerClass {
         await this.notifyReplacedGeneration(
           streamId,
           receipt.createdAt,
+          { userId: job.userId, tenantId: job.tenantId },
           receipt.conversationId,
           fallbackConversationId,
           job.creationAttemptId,
@@ -1551,6 +1593,17 @@ class GenerationJobManagerClass {
         acknowledged.push(receipt.createdAt);
       } else {
         allReceiptsDelivered = false;
+        if (hadRunningProvider) {
+          // The atomic replacement already removed this predecessor from active
+          // storage, and an unconfirmed handoff terminalizes the replacement too —
+          // leaving NOTHING a deletion quiesce could discover while the
+          // predecessor's provider may still be generating. Retain its owner lease
+          // on a heartbeat whose renewal predicate is the durable acknowledgement
+          // proof: acquisition failures keep retrying rather than degrading to a
+          // one-shot, and the retainer stands down once the owner ACKs (and thereby
+          // holds its own lease through the pre-ACK fence).
+          this.retainPredecessorOwnerLease(job.userId, streamId, job.tenantId, receipt.createdAt);
+        }
       }
     }
 
@@ -2144,6 +2197,7 @@ class GenerationJobManagerClass {
       await this.notifyReplacedGeneration(
         streamId,
         predecessorCreatedAt,
+        { userId: jobData.userId, tenantId: jobData.tenantId },
         predecessorConversationId,
         conversationId,
       );
@@ -2357,6 +2411,9 @@ class GenerationJobManagerClass {
       status: jobData.status as t.GenerationJobStatus,
       createdAt: jobData.createdAt,
       completedAt: jobData.completedAt,
+      // Deletion-side settlement guards key on this: a terminal job whose owner is
+      // still persisting must not read as settled just because it left the active set.
+      terminalPersistencePending: jobData.terminalPersistencePending,
       abortController: runtime.abortController,
       error: jobData.error,
       metadata: {
@@ -2367,6 +2424,13 @@ class GenerationJobManagerClass {
         generationProtocolVersion: jobData.generationProtocolVersion,
         userMessage: jobData.userMessage,
         responseMessageId: jobData.responseMessageId,
+        // Scheduled-fire identity. Callers read `job.metadata.scheduleId` to attribute a
+        // run to its schedule and to tell it from a replacement interactive turn that
+        // reused the conversationId, so it has to survive the facade.
+        scheduleId: jobData.scheduleId,
+        scheduledFor: jobData.scheduledFor,
+        scheduleManual: jobData.scheduleManual,
+        scheduleConfigRevision: jobData.scheduleConfigRevision,
         sender: jobData.sender,
         endpoint: jobData.endpoint,
         iconURL: jobData.iconURL,
@@ -3067,7 +3131,16 @@ class GenerationJobManagerClass {
     status: TerminalJobClaim['status'],
     error?: string,
     expectedCreatedAt?: number,
-    options: { persistencePending?: boolean; failedPauseActionId?: string } = {},
+    options: {
+      persistencePending?: boolean;
+      failedPauseActionId?: string;
+      preserveForReconcile?: boolean;
+      /** The schedule outcome this owner intends to record, stamped on the retained
+       *  job so a reconciler recovering from a failed outcome write reproduces the
+       *  owner's classification instead of re-deriving `success` from a generic
+       *  `complete`. See SerializableJobData.scheduleOutcome. */
+      scheduleOutcome?: { status: string; error?: string };
+    } = {},
   ): Promise<TerminalJobClaim | null> {
     if (
       options.failedPauseActionId != null &&
@@ -3138,8 +3211,18 @@ class GenerationJobManagerClass {
           : jobData.pendingActionId != null && { expectActionId: jobData.pendingActionId }),
       }),
       patch: {
-        completedAt,
+        // Omitted under preserveForReconcile: a completedAt-less terminal is the
+        // cross-store retention signal the schedules reconciler depends on.
+        ...(options.preserveForReconcile === true ? {} : { completedAt }),
         ...(terminalError != null && { error: terminalError }),
+        // Written in the SAME transaction as the terminal CAS, so retained evidence and
+        // the owner's intended classification can never disagree.
+        ...(options.scheduleOutcome != null && {
+          scheduleOutcome: options.scheduleOutcome.status,
+          ...(options.scheduleOutcome.error != null && {
+            scheduleOutcomeError: options.scheduleOutcome.error,
+          }),
+        }),
         ...(options.persistencePending === true && {
           terminalPersistencePending: true,
           terminalPersistenceStartedAt: completedAt,
@@ -3167,6 +3250,7 @@ class GenerationJobManagerClass {
       status,
       ...(terminalError != null && { error: terminalError }),
       ...(options.persistencePending === true && { persistencePending: true as const }),
+      ...(options.preserveForReconcile === true && { preserveForReconcile: true as const }),
       drainedSteers: Object.freeze([...drainedSteers]),
     });
     this.terminalClaimRuntimes.set(claim, runtime ?? null);
@@ -3376,6 +3460,7 @@ class GenerationJobManagerClass {
         const terminalJob = await this.jobStore.getJob(streamId);
         if (
           !retainForTerminalReplay &&
+          claim.preserveForReconcile !== true &&
           (terminalJob?.createdAt !== createdAt || terminalJob.terminalPersistencePending !== true)
         ) {
           // A same-stream replacement created after the claim makes this a safe
@@ -3438,22 +3523,71 @@ class GenerationJobManagerClass {
    * fully transmitted. It will be cleaned up when subscribers disconnect or
    * by the periodic cleanup job.
    */
+  /**
+   * `options.preserveForReconcile` RETAINS the terminal job record (WITHOUT `completedAt`)
+   * instead of deleting it. It is set when a scheduled run's inline outcome write has
+   * exhausted its Mongo retries, making this job the only surviving evidence that the run
+   * finished — the schedules reconciler reads it and deletes it afterward. Omitting
+   * `completedAt` is what keeps the finished-job sweep from reaping that evidence first.
+   */
   async completeJob(
     streamId: string,
     error?: string,
     expectedCreatedAt?: number,
+    options?: {
+      preserveForReconcile?: boolean;
+      scheduleOutcome?: { status: string; error?: string };
+    },
   ): Promise<boolean> {
     const claim = await this.claimTerminalJob(
       streamId,
       error ? 'error' : 'complete',
       error,
       expectedCreatedAt,
+      {
+        preserveForReconcile: options?.preserveForReconcile,
+        scheduleOutcome: options?.scheduleOutcome,
+      },
     );
     if (!claim) {
       return false;
     }
     await this.finishTerminalJob(claim);
     return true;
+  }
+
+  /**
+   * Refresh the schedule-outcome stamp on an existing job (see
+   * SerializableJobData.scheduleOutcome). The stamp is normally written inside the
+   * terminal CAS with the outcome known at claim time — but a response-persistence
+   * failure AFTER a won `complete` claim changes the truthful outcome to `error`, and
+   * if the Mongo outcome write then also fails, the retained evidence is all a
+   * reconciler ever sees. The job store is a different failure domain than Mongo, so
+   * this refresh usually survives exactly the outage that made it necessary.
+   * Identity-fenced by the store's `updateJob`; best-effort (returns false on failure).
+   */
+  async updateScheduleOutcome(
+    streamId: string,
+    expectedCreatedAt: number | undefined,
+    outcome: { status: string; error?: string },
+  ): Promise<boolean> {
+    try {
+      await this.jobStore.updateJob(
+        streamId,
+        {
+          scheduleOutcome: outcome.status,
+          ...(outcome.error != null && { scheduleOutcomeError: outcome.error }),
+        },
+        expectedCreatedAt,
+      );
+      return true;
+    } catch (error) {
+      logger.warn(
+        `[GenerationJobManager] Failed to refresh schedule-outcome stamp for ${streamId}:`,
+        error,
+      );
+      return false;
+    }
   }
 
   /**
@@ -3467,12 +3601,22 @@ class GenerationJobManagerClass {
     actionId: string,
     error: string,
     expectedCreatedAt?: number,
+    options?: {
+      /** Retain the error terminal as reconcile evidence (see claimTerminalJob).
+       *  Scheduled fires MUST pass this: a failed-pause error job on the ordinary
+       *  short completed TTL evaporates during any outage longer than that TTL, and
+       *  the reconciler then misreads the vanished run as `interrupted`. */
+      preserveForReconcile?: boolean;
+      scheduleOutcome?: { status: string; error?: string };
+    },
   ): Promise<boolean> {
     if (actionId.length === 0) {
       return false;
     }
     const claim = await this.claimTerminalJob(streamId, 'error', error, expectedCreatedAt, {
       failedPauseActionId: actionId,
+      preserveForReconcile: options?.preserveForReconcile,
+      scheduleOutcome: options?.scheduleOutcome,
     });
     if (!claim) {
       return false;
@@ -3495,10 +3639,120 @@ class GenerationJobManagerClass {
    * that the Redis chunk-log reconstruction dropped — reaches the LIVE client
    * too, not just the saved message. Pure/optional; identity when omitted.
    */
+  /**
+   * Re-signals an abort whose terminal CAS already landed. The first abort flips the
+   * job to `aborted` BEFORE its cross-replica publication, so a failed publish leaves
+   * a generation running against a job every retry reads as terminal — and a retry
+   * that trusts that status returns "delivered" without ever republishing. This is
+   * the retry's delivery path: emit the abort again (awaited), abort any local
+   * runtime, and report delivery on the same honest basis as abortJob — generation
+   * OWNERSHIP, never publish success. Callers confirm actual delivery by the run
+   * settling (the owner settles last), which their bounded drains already poll.
+   */
+  async resignalAbort(
+    streamId: string,
+    expectedCreatedAt?: number,
+  ): Promise<{ delivered: boolean; published: boolean }> {
+    const jobData = await this.jobStore.getJob(streamId);
+    if (
+      jobData == null ||
+      jobData.status !== 'aborted' ||
+      (expectedCreatedAt != null && jobData.createdAt !== expectedCreatedAt)
+    ) {
+      return { delivered: false, published: false };
+    }
+    const runtime = this.runtimeState.get(streamId);
+    if (runtime?.createdAt === jobData.createdAt) {
+      runtime.abortController.abort();
+    }
+    // `published` reports whether the republication left this replica (see
+    // AbortResult.signalPublished); callers must stay retryable when it did not,
+    // instead of discarding a swallowed failure and answering success.
+    const delivered = this.ownedJobs.get(streamId) === jobData.createdAt;
+    let published = true;
+    if (this.eventTransport.emitAbort) {
+      try {
+        if (!delivered && this.eventTransport.emitAbortConfirmed != null) {
+          // ESCALATE exactly as abortJob does. Awaiting the plain `emitAbort` cannot
+          // detect a failure: the signature is void and the Redis implementation
+          // fire-and-forgets its publish behind an internal catch, so the await always
+          // resolves and `published` was unconditionally true — during an outage this
+          // retry path answered "republished" and the deletion quiesce cleared its
+          // durable fence while the peer generation kept running. The acknowledged
+          // variant returns the owner's correlated ack (or its durable proof).
+          published = await withTimeout(
+            this.eventTransport.emitAbortConfirmed(streamId, jobData.createdAt),
+            ABORT_PUBLISH_TIMEOUT_MS,
+            `Abort re-acknowledgement timed out for ${streamId}`,
+          );
+        } else {
+          await withTimeout(
+            Promise.resolve(this.eventTransport.emitAbort(streamId, jobData.createdAt)),
+            ABORT_PUBLISH_TIMEOUT_MS,
+            `Abort republication timed out for ${streamId}`,
+          );
+        }
+      } catch (err) {
+        published = false;
+        logger.error(`[GenerationJobManager] Failed to republish abort for ${streamId}:`, err);
+      }
+    }
+    if (!delivered && !published) {
+      // HEARTBEAT the fence: the stop lease is TTL-bounded and never renewed on its
+      // own, so each retry re-registers the SAME deterministic lease while the stop
+      // remains undelivered — the deletion quiesce keeps deferring for as long as
+      // someone is still trying to deliver it.
+      await this.jobStore
+        .registerUserFinalization?.(
+          jobData.userId,
+          streamId,
+          jobData.tenantId,
+          jobData.createdAt,
+          USER_FINALIZATION_STOP_LEASE,
+        )
+        .catch(() => undefined);
+    } else {
+      // Delivery finally left (or this replica owns the generation): the retained
+      // stop lease has served its purpose. A LOCAL delivery must hand off to the
+      // owner lease FIRST — the owner's catch persistence is still ahead — and the
+      // stop lease stays if that handoff fails (fail closed). A published delivery
+      // was fenced by the pre-ACK hook on the owner's replica.
+      let handedOff = true;
+      if (delivered) {
+        handedOff = await this.acquireOwnerLease(
+          jobData.userId,
+          streamId,
+          jobData.tenantId,
+          jobData.createdAt,
+        )
+          .then(() => true)
+          .catch(() => false);
+      }
+      if (handedOff) {
+        await this.jobStore
+          .clearUserFinalization?.(
+            jobData.userId,
+            streamId,
+            jobData.tenantId,
+            jobData.createdAt,
+            USER_FINALIZATION_STOP_LEASE,
+          )
+          .catch(() => undefined);
+      }
+    }
+    return { delivered, published };
+  }
+
   async abortJob(
     streamId: string,
     options?: {
       transformAbortContent?: (content: TMessageContentParts[]) => TMessageContentParts[];
+      /**
+       * Retain the aborted job (as `aborted`, WITHOUT `completedAt`) instead of deleting
+       * it, so a scheduled-fire reconciler whose inline outcome write failed can still
+       * observe the abort. The reconciler deletes it afterward.
+       */
+      preserveForReconcile?: boolean;
       /** Required durable work (for example saving the partial response and
        * pruning the paused checkpoint) that must finish before the normal
        * FINAL lets the client submit against that history. Throwing emits a
@@ -3530,6 +3784,24 @@ class GenerationJobManagerClass {
         jobData,
         success: false,
         failureReason: 'generation_replaced',
+        finalEvent: null,
+        collectedUsage: [],
+      };
+    }
+
+    if (
+      options?.expectedCreatedAt != null &&
+      (jobData == null || jobData.createdAt !== options.expectedCreatedAt)
+    ) {
+      // Placed BEFORE the branches below: both call reconcileInactiveGeneration, which
+      // releases job ownership — a real side effect on the wrong generation.
+      logger.debug(`[GenerationJobManager] Abort skipped (generation mismatch): ${streamId}`);
+      recordGenerationJob(this.storeLabel, 'abort_failed');
+      return {
+        text: '',
+        content: [],
+        jobData: null,
+        success: false,
         finalEvent: null,
         collectedUsage: [],
       };
@@ -3619,6 +3891,51 @@ class GenerationJobManagerClass {
       ? parseTextParts(abortContent as TMessageContentParts[], false, { includeSteer: true })
       : '';
 
+    /** FENCE BEFORE THE CAS, fail closed. The abort's own persistence (the caller's
+     * `beforePublish` — checkpoint prune, partial-response save) runs between the
+     * terminal transaction and publication, while the job is already invisible to
+     * active-set enumeration; without a marker, an account-deletion quiesce in that
+     * window sees neither an active job nor a fence and can cascade while those
+     * writes still recreate rows. Registration failure REFUSES the abort — nothing
+     * has been aborted yet, so refusing merely defers, and the Stop route/quiesce
+     * both treat the failure as retryable. Generation-qualified so a late clear
+     * from a predecessor can never drop a replacement's marker. */
+    const abortLeaseId = randomUUID();
+    try {
+      await this.jobStore.registerUserFinalization?.(
+        jobData.userId,
+        streamId,
+        jobData.tenantId,
+        jobData.createdAt,
+        abortLeaseId,
+      );
+    } catch (fenceError) {
+      logger.error(
+        `[GenerationJobManager] Refusing abort — finalization marker unavailable for ${streamId}:`,
+        fenceError,
+      );
+      return {
+        success: false,
+        failureReason: 'fence_unavailable' as const,
+        jobData,
+        content: abortContent,
+        finalEvent: null,
+        text,
+        collectedUsage,
+      };
+    }
+    const clearAbortFinalization = () => {
+      void this.jobStore
+        .clearUserFinalization?.(
+          jobData.userId,
+          streamId,
+          jobData.tenantId,
+          jobData.createdAt,
+          abortLeaseId,
+        )
+        .catch(() => undefined);
+    };
+
     /** Claim terminal ownership and drain steers in one store transaction. A
      * destructive pre-CAS drain would corrupt a same-epoch run when approval
      * resolution wins `requires_action -> running`. The returned batch is the
@@ -3628,54 +3945,101 @@ class GenerationJobManagerClass {
     let transitionFrom = abortableStatus;
     let drainedSteers: SteerQueueItem[] | null = null;
     let currentAfterConflict: SerializableJobData | null = jobData;
-    // An approval decision can move the same epoch between running and
-    // requires_action after our read. Retry that legal same-generation state
-    // change instead of telling the caller it stopped a run that is still live.
-    for (let attempt = 0; attempt < 3 && drainedSteers == null; attempt++) {
-      const expectedActionId =
-        transitionFrom === 'requires_action' ? currentAfterConflict?.pendingActionId : undefined;
-      drainedSteers = await this.jobStore.transitionStatusAndDrainSteers(streamId, {
-        from: transitionFrom,
-        to: 'aborted',
-        expectCreatedAt: jobData.createdAt,
-        ...(expectedActionId != null && { expectActionId: expectedActionId }),
-        patch: {
-          completedAt: terminalPersistenceStartedAt,
-          terminalPersistencePending: true,
-          terminalPersistenceStartedAt,
-        },
-      });
-      if (drainedSteers != null) {
-        break;
+    try {
+      // An approval decision can move the same epoch between running and
+      // requires_action after our read. Retry that legal same-generation state
+      // change instead of telling the caller it stopped a run that is still live.
+      for (let attempt = 0; attempt < 3 && drainedSteers == null; attempt++) {
+        const expectedActionId =
+          transitionFrom === 'requires_action' ? currentAfterConflict?.pendingActionId : undefined;
+        drainedSteers = await this.jobStore.transitionStatusAndDrainSteers(streamId, {
+          from: transitionFrom,
+          to: 'aborted',
+          expectCreatedAt: jobData.createdAt,
+          ...(expectedActionId != null && { expectActionId: expectedActionId }),
+          patch: {
+            // preserveForReconcile omits completedAt so the finished-job sweep can't
+            // reap the abort before the schedules reconciler observes it — the store
+            // holds completedAt-less terminals on the retained-evidence TTL.
+            ...(options?.preserveForReconcile ? {} : { completedAt: terminalPersistenceStartedAt }),
+            terminalPersistencePending: true,
+            terminalPersistenceStartedAt,
+          },
+        });
+        if (drainedSteers != null) {
+          break;
+        }
+        currentAfterConflict = await this.jobStore.getJob(streamId);
+        if (
+          currentAfterConflict?.createdAt === jobData.createdAt &&
+          currentAfterConflict.status === 'requires_action' &&
+          currentAfterConflict.terminalPersistencePending === true
+        ) {
+          currentAfterConflict = await this._approvals.waitForPausePersistence(
+            streamId,
+            jobData.createdAt,
+          );
+        }
+        if (
+          currentAfterConflict?.createdAt !== jobData.createdAt ||
+          (currentAfterConflict.status !== 'running' &&
+            currentAfterConflict.status !== 'requires_action')
+        ) {
+          break;
+        }
+        if (
+          currentAfterConflict.status === transitionFrom &&
+          (transitionFrom !== 'requires_action' ||
+            currentAfterConflict.pendingActionId === expectedActionId)
+        ) {
+          break;
+        }
+        transitionFrom = currentAfterConflict.status;
       }
-      currentAfterConflict = await this.jobStore.getJob(streamId);
-      if (
-        currentAfterConflict?.createdAt === jobData.createdAt &&
-        currentAfterConflict.status === 'requires_action' &&
-        currentAfterConflict.terminalPersistencePending === true
-      ) {
-        currentAfterConflict = await this._approvals.waitForPausePersistence(
-          streamId,
-          jobData.createdAt,
+    } catch (transitionError) {
+      // A THROW is not proof the CAS did not commit: a Lua transaction can commit
+      // and lose its reply, leaving an aborted job invisible to active-set scans
+      // whose provider was never signalled. Disambiguate by re-reading the exact
+      // generation; only a job still live under this identity proves no commit.
+      let observedAfterThrow: SerializableJobData | null | undefined;
+      try {
+        observedAfterThrow = await this.jobStore.getJob(streamId);
+      } catch {
+        observedAfterThrow = undefined;
+      }
+      const provablyUncommitted =
+        observedAfterThrow != null &&
+        observedAfterThrow.createdAt === jobData.createdAt &&
+        (observedAfterThrow.status === 'running' ||
+          observedAfterThrow.status === 'requires_action');
+      if (provablyUncommitted) {
+        clearAbortFinalization();
+      } else {
+        // Committed or ambiguous: hand the fence to the deterministic stop lease
+        // (renewed by every resignal attempt) so the retry path can re-drive
+        // delivery; keep the contender lease if even that handoff fails.
+        const handedOff = await this.jobStore
+          .registerUserFinalization?.(
+            jobData.userId,
+            streamId,
+            jobData.tenantId,
+            jobData.createdAt,
+            USER_FINALIZATION_STOP_LEASE,
+          )
+          .then(() => true)
+          .catch(() => false);
+        if (handedOff) {
+          clearAbortFinalization();
+        }
+        logger.error(
+          `[GenerationJobManager] Abort transition threw with committed/ambiguous outcome for ${streamId}; retaining fence`,
         );
       }
-      if (
-        currentAfterConflict?.createdAt !== jobData.createdAt ||
-        (currentAfterConflict.status !== 'running' &&
-          currentAfterConflict.status !== 'requires_action')
-      ) {
-        break;
-      }
-      if (
-        currentAfterConflict.status === transitionFrom &&
-        (transitionFrom !== 'requires_action' ||
-          currentAfterConflict.pendingActionId === expectedActionId)
-      ) {
-        break;
-      }
-      transitionFrom = currentAfterConflict.status;
+      throw transitionError;
     }
     if (drainedSteers == null) {
+      // Lost the CAS: this call will persist nothing, so its fence releases now.
+      clearAbortFinalization();
       const currentJob = await this.jobStore.getJob(streamId);
       this.reconcileInactiveGeneration(streamId, jobData.createdAt, currentJob, runtime);
       const jobStillActive =
@@ -3703,9 +4067,19 @@ class GenerationJobManagerClass {
       ...(jobData.conversationId != null && { conversationId: jobData.conversationId }),
       status: 'aborted',
       persistencePending: true,
+      ...(options?.preserveForReconcile === true && { preserveForReconcile: true as const }),
       drainedSteers: Object.freeze([...drainedSteers]),
     });
     this.terminalClaimRuntimes.set(terminalClaim, runtime ?? null);
+
+    // `transitionFrom`, NOT the pre-race `abortableStatus`: the retry loop above
+    // re-reads and re-aims the CAS when an approval decision moves the same generation,
+    // so a job observed `requires_action` can be aborted FROM `running`. Treating that
+    // as a paused job made delivery vacuously true for a live generation this replica
+    // does not own — reporting a stop no generating process ever received.
+    let abortSignalDelivered =
+      transitionFrom === 'requires_action' || this.ownedJobs.get(streamId) === jobData.createdAt;
+    let abortSignalPublished = true;
 
     try {
       const pendingSteers = drainedSteers.map(toPendingSteer);
@@ -3713,20 +4087,87 @@ class GenerationJobManagerClass {
       // Signal only the generation whose terminal transaction won above. The
       // transport tag prevents a delayed predecessor abort from reaching a
       // same-stream replacement on another replica.
+      //
+      // Local delivery is judged by GENERATION OWNERSHIP (`ownedJobs`), never by
+      // mere runtime presence — a subscriber-only replica also holds runtime state,
+      // and counting it as delivery would report a stop no generating process ever
+      // received. A paused job has no generation loop to signal, so delivery is
+      // vacuously true for it. Callers (the Stop route, the account-deletion
+      // quiesce) use these two fields to decide whether an abort still needs a
+      // fence: `signalDelivered === false && signalPublished === false` is the only
+      // combination that proves the stop never left this replica.
+      // Stop the LOCAL generation BEFORE any network publication. The publish can
+      // hang for the whole timeout during a transport outage, and an owned
+      // same-replica generation left running behind a job every retry already sees
+      // as terminal keeps generating and billing. The unsubscribe runs first so
+      // this replica does not consume its own publication.
+      if (runtime) {
+        this.releaseAbortSubscription(runtime);
+      }
+      // OWNER-LIFECYCLE LEASE (held) before the trip, mirroring the transport's
+      // pre-ACK fence: this abort's own lease clears when the call returns, but the
+      // owned generation's catch persists asynchronously after — the owner lease
+      // bridges that gap and the owner's catch releases it once its writes land.
+      // FAIL CLOSED post-CAS: the trip itself cannot be withheld (the job is already
+      // terminal and its provider must stop), so an unacquirable lease instead
+      // downgrades delivery — the finally's retention handoff then keeps the user
+      // fenced and the Stop route stays retryable.
+      if (abortSignalDelivered && runtime?.createdAt === jobData.createdAt) {
+        try {
+          await this.acquireOwnerLease(
+            jobData.userId,
+            streamId,
+            jobData.tenantId,
+            jobData.createdAt,
+          );
+        } catch (leaseError) {
+          logger.error(
+            `[GenerationJobManager] Owner lease unavailable for local abort of ${streamId}; downgrading delivery:`,
+            leaseError,
+          );
+          abortSignalDelivered = false;
+        }
+      }
+      runtime?.abortController.abort();
+
       if (this.eventTransport.emitAbort) {
         try {
-          this.eventTransport.emitAbort(streamId, jobData.createdAt);
+          if (!abortSignalDelivered && this.eventTransport.emitAbortConfirmed != null) {
+            // Peer-owned generation: dev's acknowledged variant is stronger evidence
+            // than a publish that returned — it waits for the owner's correlated ack
+            // (or its durable proof). Bounded so a transport outage cannot hold the
+            // Stop route past its own persistence work.
+            abortSignalPublished = await withTimeout(
+              this.eventTransport.emitAbortConfirmed(streamId, jobData.createdAt),
+              ABORT_PUBLISH_TIMEOUT_MS,
+              `Abort acknowledgement timed out for ${streamId}`,
+            );
+          } else {
+            // Awaited via Promise.resolve: dev's transport signature is void, but a
+            // transport whose publish rejects asynchronously must still be observed —
+            // reporting an abort as published that never left is what the Stop route's
+            // retryability and the deletion quiesce's fence both key on. Bounded so a
+            // stalled transport cannot hold the caller past its persistence work.
+            await withTimeout(
+              Promise.resolve(this.eventTransport.emitAbort(streamId, jobData.createdAt)),
+              ABORT_PUBLISH_TIMEOUT_MS,
+              `Abort publication timed out for ${streamId}`,
+            );
+          }
         } catch (abortError) {
+          abortSignalPublished = false;
           logger.error(
             `[GenerationJobManager] Failed to publish terminal abort for ${streamId}:`,
             abortError,
           );
         }
+        if (!abortSignalPublished) {
+          // RETAIN the terminal job: it is the only thing a retry (or the Stop
+          // route's immediate resignalAbort) can re-signal from. Reusing dev's
+          // publication-failure retention keeps one cleanup rule for both cases.
+          this.terminalPublicationFailures.add(terminalClaim);
+        }
       }
-      if (runtime) {
-        this.releaseAbortSubscription(runtime);
-      }
-      runtime?.abortController.abort();
 
       // A chunk append racing the initial non-destructive snapshot either
       // commits before the terminal CAS or loses its own running-status guard.
@@ -3801,7 +4242,16 @@ class GenerationJobManagerClass {
 
       const abortResult: AbortResult = {
         success: true,
+        // Distinct from `success` (the terminal CAS): whether a live generation, if
+        // one exists, actually received the stop. Deletion drains and the Stop
+        // route's retryability gate on these; the route's persistence work keeps
+        // gating on `success` alone.
+        signalDelivered: abortSignalDelivered,
+        signalPublished: abortSignalPublished,
         jobData,
+        // The status the CAS won from, which the retry loop may have re-aimed away
+        // from `jobData.status`; see AbortResult.abortedFromStatus.
+        abortedFromStatus: transitionFrom,
         content: abortContent,
         finalEvent: abortFinalEvent,
         text,
@@ -3834,6 +4284,35 @@ class GenerationJobManagerClass {
       };
     } finally {
       await this.finishTerminalJob(terminalClaim);
+      // Release only when the stop provably reached a generation (or at least left
+      // this replica): with delivery AND publication both failed, the remote owner
+      // keeps generating and will persist its abort-catch writes whenever the signal
+      // finally lands — a user Stop writes no durable abort fence, so a lease is the
+      // ONLY thing deferring a deletion quiesce in that window. The retention is
+      // handed to the DETERMINISTIC stop lease (renewed by every resignal attempt,
+      // cleared when one finally leaves) before the contender lease releases, so
+      // there is no uncovered instant; if the handoff itself fails, the contender
+      // lease is kept instead.
+      if (abortSignalDelivered || abortSignalPublished) {
+        clearAbortFinalization();
+      } else {
+        logger.warn(
+          `[GenerationJobManager] Retaining stop lease for ${streamId} — stop not yet delivered`,
+        );
+        const handedOff = await this.jobStore
+          .registerUserFinalization?.(
+            jobData.userId,
+            streamId,
+            jobData.tenantId,
+            jobData.createdAt,
+            USER_FINALIZATION_STOP_LEASE,
+          )
+          .then(() => true)
+          .catch(() => false);
+        if (handedOff) {
+          clearAbortFinalization();
+        }
+      }
     }
   }
 
@@ -6434,10 +6913,15 @@ class GenerationJobManagerClass {
         );
       }
     }
+    // Forward the job we ALREADY read. Without it the expiry re-reads the store, which
+    // is not just a wasted round trip: the preserve decision keys on `scheduleId`, so a
+    // second read that returns null (or a replacement) would drop a scheduled run's
+    // retained evidence — the opposite of what the first read established.
     const expiredCreatedAt = await this._approvals.expireWithIdentity(
       streamId,
       actionId,
       expectedCreatedAt ?? observedJob?.createdAt,
+      observedJob,
     );
     if (expiredCreatedAt == null) {
       return false;
@@ -6767,6 +7251,217 @@ class GenerationJobManagerClass {
    */
   async getActiveJobIdsForUser(userId: string, tenantId?: string): Promise<string[]> {
     return this.jobStore.getActiveJobIdsByUser(userId, tenantId);
+  }
+
+  /** Owner-side persistence acknowledgement (see IJobStore.registerUserFinalization).
+   * The trio is optional on the store contract: a legacy store without marker support
+   * must FAIL registration (the caller then keeps its billed post-terminal work inside
+   * the active-set window — the synchronous-title fallback), while clear/count degrade
+   * to no-op/0 because nothing can ever have been deferred. */
+  /** Installs the owner-lifecycle lease as the transport's pre-ACK fence: the
+   * acknowledgement releases the stopping side's lease, so the owner's must be
+   * durable — and HELD — first (see IEventTransport.beforeAbortAcknowledged).
+   * Throws on failure, which suppresses the acknowledgement (fail closed).
+   *
+   * The store job is read for the OWNER IDENTITY only, never as a generation
+   * gate: during a replacement handoff the store already holds the replacement,
+   * while the abort being acknowledged targets the PREDECESSOR generation — and
+   * `assertOwnerCompatible` guarantees both belong to the same owner. Gating on
+   * `job.createdAt === generationId` silently skipped exactly that case. */
+  private installAbortAcknowledgementFence(): void {
+    this.eventTransport.beforeAbortAcknowledged = async (streamId, generationId) => {
+      const job = await this.jobStore.getJob(streamId);
+      if (job == null) {
+        throw new Error(`No job to resolve the abort owner for ${streamId}`);
+      }
+      await this.acquireOwnerLease(job.userId, streamId, job.tenantId, generationId);
+    };
+  }
+
+  private ownerLeaseHolds = new Map<string, () => void>();
+
+  private ownerLeaseKey(streamId: string, createdAt: number): string {
+    return `${streamId}:${createdAt}`;
+  }
+
+  /**
+   * Acquires (or refreshes) the manager-owned, heartbeat-held owner-lifecycle lease
+   * for a generation. One deterministic lease field per (stream, generation) — see
+   * USER_FINALIZATION_OWNER_LEASE — with the HOLD living on this process: the
+   * heartbeat renews every minute so live owner-side persistence can never outlive
+   * the store TTL, and {@link releaseOwnerLease} (called by the generation owner's
+   * catch once its writes land) stops it. Throws when the initial registration
+   * cannot be made durable, so callers fail closed.
+   */
+  private async acquireOwnerLease(
+    userId: string,
+    streamId: string,
+    tenantId: string | undefined,
+    createdAt: number,
+  ): Promise<void> {
+    const key = this.ownerLeaseKey(streamId, createdAt);
+    await this.registerUserFinalization(
+      userId,
+      streamId,
+      tenantId,
+      createdAt,
+      USER_FINALIZATION_OWNER_LEASE,
+    );
+    if (this.ownerLeaseHolds.has(key)) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void this.registerUserFinalization(
+        userId,
+        streamId,
+        tenantId,
+        createdAt,
+        USER_FINALIZATION_OWNER_LEASE,
+      ).catch(() => undefined);
+    }, USER_FINALIZATION_RENEWAL_MS);
+    timer.unref?.();
+    this.ownerLeaseHolds.set(key, () => clearInterval(timer));
+  }
+
+  /**
+   * Releases the owner-lifecycle lease for a generation: stops the local heartbeat
+   * (when this process holds it) and clears the shared field. Called by the
+   * generation owner's settlement paths — by then every owner-side write has landed
+   * or failed for good.
+   */
+  async releaseOwnerLease(
+    userId: string,
+    streamId: string,
+    tenantId: string | undefined,
+    createdAt: number,
+  ): Promise<void> {
+    const key = this.ownerLeaseKey(streamId, createdAt);
+    const stop = this.ownerLeaseHolds.get(key);
+    if (stop != null) {
+      this.ownerLeaseHolds.delete(key);
+      stop();
+    }
+    await this.jobStore
+      .clearUserFinalization?.(userId, streamId, tenantId, createdAt, USER_FINALIZATION_OWNER_LEASE)
+      .catch(() => undefined);
+  }
+
+  /**
+   * Cross-process retention of a PREDECESSOR's owner lease when its abort delivery
+   * is unconfirmed (a failed replacement handoff). This process cannot know when the
+   * remote owner settles, so the renewal predicate is the durable acknowledgement
+   * proof: once the owner has ACKed — and therefore holds its own lease through the
+   * pre-ACK fence — this retainer stops renewing WITHOUT clearing the shared field.
+   * Acquisition failures keep retrying on the heartbeat rather than degrading to a
+   * one-shot: the fence keeps trying to exist for as long as it is needed.
+   */
+  private retainPredecessorOwnerLease(
+    userId: string,
+    streamId: string,
+    tenantId: string | undefined,
+    createdAt: number,
+  ): void {
+    const key = this.ownerLeaseKey(streamId, createdAt);
+    if (this.ownerLeaseHolds.has(key)) {
+      return;
+    }
+    const renew = () => {
+      void (async () => {
+        if (this.eventTransport.hasAbortAcknowledgement != null) {
+          const acknowledged = await this.eventTransport
+            .hasAbortAcknowledgement(streamId, createdAt)
+            .catch(() => false);
+          if (acknowledged) {
+            const stop = this.ownerLeaseHolds.get(key);
+            if (stop != null) {
+              this.ownerLeaseHolds.delete(key);
+              stop();
+            }
+            return;
+          }
+        }
+        await this.registerUserFinalization(
+          userId,
+          streamId,
+          tenantId,
+          createdAt,
+          USER_FINALIZATION_OWNER_LEASE,
+        ).catch(() => undefined);
+      })();
+    };
+    const timer = setInterval(renew, USER_FINALIZATION_RENEWAL_MS);
+    timer.unref?.();
+    this.ownerLeaseHolds.set(key, () => clearInterval(timer));
+    renew();
+  }
+
+  /**
+   * Registers a finalization lease and HEARTBEATS it until released. The store TTL
+   * (five minutes) only bounds a crashed holder; live persistence — a stalled save,
+   * a long deferred title — can legitimately outlive it, and an expired lease
+   * reopens exactly the deletion window it fences. Registration failure throws
+   * (callers fail closed); renewal failures are best-effort, bounded by the TTL.
+   */
+  async holdUserFinalization(
+    userId: string,
+    streamId: string,
+    tenantId?: string,
+    generationId?: number,
+    leaseId?: string,
+  ): Promise<{ leaseId: string; release: () => void }> {
+    const lease = leaseId ?? randomUUID();
+    await this.registerUserFinalization(userId, streamId, tenantId, generationId, lease);
+    const timer = setInterval(() => {
+      void this.registerUserFinalization(userId, streamId, tenantId, generationId, lease).catch(
+        () => undefined,
+      );
+    }, USER_FINALIZATION_RENEWAL_MS);
+    timer.unref?.();
+    let released = false;
+    const release = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      clearInterval(timer);
+      void this.clearUserFinalization(userId, streamId, tenantId, generationId, lease).catch(
+        () => undefined,
+      );
+    };
+    return { leaseId: lease, release };
+  }
+
+  async registerUserFinalization(
+    userId: string,
+    streamId: string,
+    tenantId?: string,
+    generationId?: number,
+    leaseId?: string,
+  ): Promise<void> {
+    if (this.jobStore.registerUserFinalization == null) {
+      throw new Error('Job store does not support finalization markers');
+    }
+    return this.jobStore.registerUserFinalization(
+      userId,
+      streamId,
+      tenantId,
+      generationId,
+      leaseId,
+    );
+  }
+
+  async clearUserFinalization(
+    userId: string,
+    streamId: string,
+    tenantId?: string,
+    generationId?: number,
+    leaseId?: string,
+  ): Promise<void> {
+    return this.jobStore.clearUserFinalization?.(userId, streamId, tenantId, generationId, leaseId);
+  }
+
+  async countUserFinalizations(userId: string, tenantId?: string): Promise<number> {
+    return this.jobStore.countUserFinalizations?.(userId, tenantId) ?? 0;
   }
 
   private async finalizeOwnedJobsForShutdown(): Promise<void> {
