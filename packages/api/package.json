@@ -167,6 +167,7 @@
   },
   "dependencies": {
     "@langchain/langgraph-checkpoint": "^1.1.2",
-    "@langchain/langgraph-checkpoint-mongodb": "^1.4.0"
+    "@langchain/langgraph-checkpoint-mongodb": "^1.4.0",
+    "proxy-from-env": "^2.1.0"
   }
 }
