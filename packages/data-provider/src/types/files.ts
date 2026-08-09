@@ -16,7 +16,21 @@ export enum FileSources {
   vertexai_mistral_ocr = 'vertexai_mistral_ocr',
   text = 'text',
   document_parser = 'document_parser',
+  pdf_inspector = 'pdf_inspector',
+  anydoc = 'anydoc',
 }
+
+/**
+ * Local document parsers, whose extraction results keep the uploaded file's MIME
+ * type. Remote OCR results must not: its supported types include images, and an
+ * OCR'd image stored as `image/png` with a provider marker for a filepath renders
+ * as a broken thumbnail.
+ */
+export const documentParserSources: ReadonlySet<string> = new Set<string>([
+  FileSources.document_parser,
+  FileSources.pdf_inspector,
+  FileSources.anydoc,
+]);
 
 export const checkOpenAIStorage = (source: string) =>
   source === FileSources.openai || source === FileSources.azure;
@@ -68,9 +82,16 @@ export type FileConfig = {
   };
   ocr?: {
     supportedMimeTypes?: RegexLike[];
+    /** Server-derived signal that an OCR strategy is configured. */
+    enabled?: boolean;
+  };
+  documentParser?: {
+    supportedMimeTypes?: RegexLike[];
   };
   text?: {
     supportedMimeTypes?: RegexLike[];
+    /** Server-derived signal that a RAG text service is configured. */
+    enabled?: boolean;
   };
   stt?: {
     supportedMimeTypes?: RegexLike[];
@@ -95,9 +116,14 @@ export type FileConfigInput = {
   };
   ocr?: {
     supportedMimeTypes?: string[];
+    enabled?: boolean;
+  };
+  documentParser?: {
+    supportedMimeTypes?: string[];
   };
   text?: {
     supportedMimeTypes?: string[];
+    enabled?: boolean;
   };
   stt?: {
     supportedMimeTypes?: string[];
@@ -130,6 +156,8 @@ export type TFile = {
   height?: number;
   expiresAt?: string | Date;
   preview?: string;
+  /** Share-safe marker for a parsed document whose durable preview is extracted text. */
+  hasTextPreview?: boolean;
   text?: string;
   /**
    * Format of the `text` field. `'html'` means the backend produced
