@@ -1,5 +1,10 @@
 const mongoose = require('mongoose');
-const { RoleBits, createModels, tenantStorage } = require('@librechat/data-schemas');
+const {
+  RoleBits,
+  createModels,
+  tenantStorage,
+  getMCPAuthorityConsistencyModule,
+} = require('@librechat/data-schemas');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const {
   ResourceType,
@@ -92,6 +97,33 @@ describe('PermissionService', () => {
   const resourceId = new mongoose.Types.ObjectId();
   const grantedById = new mongoose.Types.ObjectId();
   const roleResourceId = new mongoose.Types.ObjectId();
+
+  test('publishes remote-agent permission batches without dirtying on invalid input', async () => {
+    const consistency = getMCPAuthorityConsistencyModule(mongoose);
+    await consistency.initializeMCPAuthorityConsistency();
+    const before = await consistency.getMCPAuthorityConsistencyStatus();
+
+    await bulkUpdateResourcePermissions({
+      resourceType: ResourceType.REMOTE_AGENT,
+      resourceId,
+      updatedPrincipals: [],
+      revokedPrincipals: [],
+      grantedBy: grantedById,
+    });
+
+    await expect(consistency.assertGeneration(before.generation + 1)).resolves.toBeUndefined();
+
+    await expect(
+      bulkUpdateResourcePermissions({
+        resourceType: ResourceType.REMOTE_AGENT,
+        resourceId,
+        updatedPrincipals: null,
+        revokedPrincipals: [],
+        grantedBy: grantedById,
+      }),
+    ).rejects.toThrow('updatedPrincipals must be an array');
+    await expect(consistency.assertGeneration(before.generation + 1)).resolves.toBeUndefined();
+  });
 
   describe('grantPermission', () => {
     test('should grant permission to a user with a role', async () => {
@@ -2189,6 +2221,23 @@ describe('syncUserEntraGroupMemberships - $pullAll on Group.memberIds', () => {
     expect(observed).toEqual(['tenant-42', undefined]);
   });
 
+  it('rejects an active caller transaction before dirtying MCP authority', async () => {
+    const consistency = getMCPAuthorityConsistencyModule(mongoose);
+    await consistency.initializeMCPAuthorityConsistency();
+    const before = await consistency.getMCPAuthorityConsistencyStatus();
+    getUserEntraGroups.mockClear();
+
+    await syncUserEntraGroupMemberships(user, 'fake-token', {
+      inTransaction: () => true,
+    });
+
+    expect(getUserEntraGroups).not.toHaveBeenCalled();
+    await expect(consistency.getMCPAuthorityConsistencyStatus()).resolves.toMatchObject({
+      dirty: false,
+      generation: before.generation,
+    });
+  });
+
   it('should not modify groups when API returns empty list (early return)', async () => {
     await Group.create([
       {
@@ -2293,7 +2342,12 @@ describe('syncUserEntraGroupMemberships - $pullAll on Group.memberIds', () => {
       },
     ]);
 
+    const consistency = getMCPAuthorityConsistencyModule(mongoose);
+    const before = await consistency.getMCPAuthorityConsistencyStatus();
+
     await syncUserEntraGroupMemberships(user, 'fake-token');
+
+    const after = await consistency.getMCPAuthorityConsistencyStatus();
 
     // Verify ALL three groups now have the user as member
     const groupA = await Group.findOne({ idOnTheSource: 'entra-group-a' }).lean();
@@ -2305,6 +2359,7 @@ describe('syncUserEntraGroupMemberships - $pullAll on Group.memberIds', () => {
     expect(groupC).toBeTruthy();
     expect(groupC.memberIds).toContain(userEntraId);
     expect(groupC.name).toBe('Group C');
+    expect(after.generation).toBe(before.generation + 1);
 
     // Reset mock
     getEntraGroupDetailsBatch.mockResolvedValue([]);
