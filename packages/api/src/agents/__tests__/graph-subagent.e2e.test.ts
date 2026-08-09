@@ -144,8 +144,12 @@ liveDescribe('Graph subagent E2E (LibreChat)', () => {
         },
       );
 
-      const output = run
-        .getRunMessages()
+      const runMessages = run.getRunMessages();
+      if (!runMessages) {
+        throw new Error('Expected graph subagent run messages');
+      }
+
+      const output = runMessages
         .map((message) =>
           typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
         )

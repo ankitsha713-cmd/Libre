@@ -99,7 +99,7 @@ describe('agentSubagentsSchema', () => {
             agent_ids: firstAgentIds,
             edges: toChain(firstAgentIds),
             entry_agent_id: firstAgentIds[0],
-            result_agent_id: firstAgentIds.at(-1),
+            result_agent_id: firstAgentIds[firstAgentIds.length - 1],
           },
           {
             ...graph,
@@ -107,7 +107,7 @@ describe('agentSubagentsSchema', () => {
             agent_ids: secondAgentIds,
             edges: toChain(secondAgentIds),
             entry_agent_id: secondAgentIds[0],
-            result_agent_id: secondAgentIds.at(-1),
+            result_agent_id: secondAgentIds[secondAgentIds.length - 1],
           },
         ],
       }).success,
