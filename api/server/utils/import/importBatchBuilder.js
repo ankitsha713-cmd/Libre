@@ -10,17 +10,25 @@ const {
   RetentionMode,
   openAISettings,
 } = require('librechat-data-provider');
-const { bulkIncrementTagCounts, bulkSaveConvos, bulkSaveMessages } = require('~/models');
+const {
+  deleteMessages,
+  bulkSaveConvos,
+  bulkSaveMessages,
+  bulkIncrementTagCounts,
+  getConvosQueried,
+} = require('~/models');
 const { FALLBACK_MODEL_BY_ENDPOINT } = require('./defaults');
 
 /**
  * Factory function for creating an instance of ImportBatchBuilder.
  * @param {string} requestUserId - The ID of the user making the request.
  * @param {object} [interfaceConfig] - Runtime interface config for import retention.
+ * @param {object} [options] - Builder options.
+ * @param {number} [options.flushThreshold=250] - Number of buffered conversations that triggers an automatic flush.
  * @returns {ImportBatchBuilder} - The newly created ImportBatchBuilder instance.
  */
-function createImportBatchBuilder(requestUserId, interfaceConfig) {
-  return new ImportBatchBuilder(requestUserId, interfaceConfig);
+function createImportBatchBuilder(requestUserId, interfaceConfig, options) {
+  return new ImportBatchBuilder(requestUserId, interfaceConfig, options);
 }
 
 /**
@@ -31,13 +39,16 @@ class ImportBatchBuilder {
    * Creates an instance of ImportBatchBuilder.
    * @param {string} requestUserId - The ID of the user making the import request.
    * @param {object} [interfaceConfig] - Runtime interface config for import retention.
+   * @param {object} [options] - Builder options.
+   * @param {number} [options.flushThreshold=250] - Number of buffered conversations that triggers an automatic flush.
    */
-  constructor(requestUserId, interfaceConfig) {
+  constructor(requestUserId, interfaceConfig, options = {}) {
     this.requestUserId = requestUserId;
     this.interfaceConfig = interfaceConfig;
     this.conversations = [];
     this.messages = [];
     this.retentionFields = undefined;
+    this.flushThreshold = options.flushThreshold ?? 250;
   }
 
   getRetentionFields() {
@@ -133,30 +144,118 @@ class ImportBatchBuilder {
   }
 
   /**
-   * Saves the batch of conversations and messages to the DB.
+   * Flushes whatever conversations and messages are currently buffered to the DB.
    * Also increments tag counts for any existing tags.
+   * Clears the buffers before awaiting the writes so a concurrent saveMessage
+   * call cannot be silently dropped or double-written.
+   * Messages are written before conversations, deliberately: the conversation
+   * record is the idempotency marker a retry uses to skip already-imported
+   * data, so it must not exist until its messages are durably saved. Writing
+   * conversations first (or concurrently) risks an empty, unrecoverable
+   * conversation if the message write fails after the conversation write
+   * succeeds.
+   * @returns {Promise<void>} A promise that resolves when the flush completes.
+   * @throws {Error} If there is an error saving the batch.
+   */
+  async flush() {
+    if (this.conversations.length === 0 && this.messages.length === 0) {
+      return;
+    }
+
+    const conversations = this.conversations;
+    const messages = this.messages;
+    this.conversations = [];
+    this.messages = [];
+
+    try {
+      await bulkSaveMessages(messages, true);
+      /** Conversation rows are the commit markers for their messages. Keep
+       * this write separate from tag maintenance so a fast tag failure cannot
+       * start cleanup while the conversation write is still in flight. */
+      await bulkSaveConvos(conversations);
+      await bulkIncrementTagCounts(
+        this.requestUserId,
+        conversations.flatMap((convo) => convo.tags),
+      );
+      logger.debug(
+        `user: ${this.requestUserId} | Added ${conversations.length} conversations and ${messages.length} messages to the DB.`,
+      );
+    } catch (error) {
+      logger.error('Error saving batch', error);
+      await this.discardOrphanedMessages(messages, conversations);
+      throw error;
+    }
+  }
+
+  /**
+   * Removes messages whose conversations never made it to the DB. Messages are
+   * written first on purpose, so a failed conversation write leaves rows no
+   * conversation points at: invisible to the user, not skipped by a retry
+   * (every run mints fresh message ids), and so duplicated on every re-import.
+   * Scoped to this user and to the ids this flush wrote. Best effort, and
+   * never allowed to mask the original failure.
+   * A rejected bulk write has an ambiguous outcome, so the database is queried
+   * for the batch's commit markers before anything is removed. This also
+   * covers failures after the conversation write, such as tag maintenance.
+   * @param {Array<{ messageId: string, conversationId: string }>} messages - the messages this flush wrote
+   * @param {Array<{ conversationId: string }>} conversations - the conversations this flush attempted
+   */
+  async discardOrphanedMessages(messages, conversations) {
+    if (messages.length === 0) {
+      return;
+    }
+    try {
+      let convoMap = {};
+      if (conversations.length > 0) {
+        ({ convoMap } = await getConvosQueried(
+          this.requestUserId,
+          conversations.map(({ conversationId }) => ({ conversationId })),
+          null,
+          conversations.length,
+        ));
+      }
+      const orphanedMessageIds = messages
+        .filter((message) => convoMap[message.conversationId] == null)
+        .map((message) => message.messageId);
+      if (orphanedMessageIds.length === 0) {
+        return;
+      }
+      await deleteMessages({
+        user: this.requestUserId,
+        messageId: { $in: orphanedMessageIds },
+      });
+    } catch (cleanupError) {
+      logger.error(
+        `user: ${this.requestUserId} | Could not remove the messages of a failed import batch`,
+        cleanupError,
+      );
+    }
+  }
+
+  /**
+   * Flushes the buffered batch once the number of buffered conversations
+   * reaches flushThreshold. Intended to be called periodically while importing
+   * to bound peak memory and Mongo op size.
+   * @returns {Promise<boolean>} Whether a flush actually ran. Callers that
+   *   promote bookkeeping on commit (the importer's asset claims) need to know
+   *   the difference between "buffered" and "written".
+   */
+  async maybeFlush() {
+    if (this.conversations.length < this.flushThreshold) {
+      return false;
+    }
+    await this.flush();
+    return true;
+  }
+
+  /**
+   * Saves whatever remains in the batch to the DB. Safe to call on an empty
+   * builder, in which case it is a no-op.
    * @returns {Promise<void>} A promise that resolves when the batch is saved.
    * @throws {Error} If there is an error saving the batch.
    */
   async saveBatch() {
-    try {
-      const promises = [];
-      promises.push(bulkSaveConvos(this.conversations));
-      promises.push(bulkSaveMessages(this.messages, true));
-      promises.push(
-        bulkIncrementTagCounts(
-          this.requestUserId,
-          this.conversations.flatMap((convo) => convo.tags),
-        ),
-      );
-      await Promise.all(promises);
-      logger.debug(
-        `user: ${this.requestUserId} | Added ${this.conversations.length} conversations and ${this.messages.length} messages to the DB.`,
-      );
-    } catch (error) {
-      logger.error('Error saving batch', error);
-      throw error;
-    }
+    await this.flush();
   }
 
   /**
