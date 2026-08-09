@@ -1,5 +1,36 @@
 # Dynamic Theme System for @librechat/client
 
+## Versioned theme definitions
+
+New themes should use the versioned `ThemeDefinition` interface. Definitions are data-only, may
+provide separate light and dark overrides, and resolve missing values against LibreChat's bundled
+defaults before any CSS variables are applied.
+
+```tsx
+const compactTheme: ThemeDefinition = {
+  version: 1,
+  name: 'compact',
+  modes: {
+    light: {
+      appearance: {
+        controlRadius: '0.25rem',
+        roundControlRadius: '9999px',
+        surfaceRadius: '0.5rem',
+        largeSurfaceRadius: '0.75rem',
+        controlHeight: '2rem',
+      },
+    },
+  },
+};
+
+<ThemeProvider themeDefinition={compactTheme}>{children}</ThemeProvider>;
+```
+
+The initial appearance registry intentionally covers only shared control shape, surface shape,
+control height, compact/normal spacing, UI typography, surface elevation, and fast/normal motion.
+`themeRGB`, `REACT_APP_THEME_*`, and the existing localStorage keys remain supported through legacy
+adapters. Theme application removes only variables owned by the theme module when a theme is reset.
+
 This theme system allows you to dynamically change colors in your React application using CSS variables and Tailwind CSS. It combines dark/light mode switching with dynamic color theming capabilities.
 
 ## Table of Contents
@@ -42,9 +73,9 @@ The theme system operates in three layers:
 
 ### Custom Theme Behavior
 
-- Only applies when `themeRGB` prop is provided
+- Prefer the versioned `themeDefinition` prop; the legacy `themeRGB` prop remains supported
 - Overrides CSS variables with bare `R G B` channel triplets
-- Maintains compatibility with existing CSS
+- Resolves missing values against the bundled light/dark defaults
 
 ## Basic Usage
 
@@ -389,7 +420,7 @@ This format allows Tailwind to apply opacity modifiers like `bg-surface-primary/
 #### 1. Colors Not Applying
 
 - **Issue**: Custom theme colors aren't showing
-- **Solution**: Ensure you're passing the `themeRGB` prop to ThemeProvider
+- **Solution**: Pass a valid `themeDefinition`, or use the legacy `themeRGB` prop for color-only overrides
 - **Check**: CSS variables in DevTools should show a bare `R G B` triplet
 
 #### 2. Circular Reference Errors
