@@ -852,6 +852,7 @@ const initializeClient = async ({
     const sub = config.subagents;
     if (!subagentsCapabilityEnabled || !sub?.enabled) {
       config.subagentAgentConfigs = [];
+      config.subagentGraphConfigs = [];
       return;
     }
 
@@ -926,6 +927,70 @@ const initializeClient = async ({
     }
 
     config.subagentAgentConfigs = resolved;
+
+    /** Resolve each graph target as an all-or-nothing team. A partial team
+     *  would change the persisted topology and can invalidate its explicit
+     *  entry/result contract, so legacy records with a missing or inaccessible
+     *  member lose the whole spawn target instead. Graph members intentionally
+     *  do not participate in the nested-subagent BFS below. */
+    const resolvedGraphs = [];
+    for (const definition of Array.isArray(sub.graphs) ? sub.graphs : []) {
+      const memberConfigs = [];
+      const stagedGraphIds = new Set();
+      const stagedPureSubagentIds = new Set();
+      let isComplete = true;
+      for (const memberId of [...new Set(definition.agent_ids ?? [])]) {
+        if (skippedAgentIds.has(memberId)) {
+          isComplete = false;
+          break;
+        }
+        if (
+          !subagentGraphIds.has(memberId) &&
+          !stagedGraphIds.has(memberId) &&
+          subagentGraphIds.size + stagedGraphIds.size >= MAX_SUBAGENT_GRAPH_NODES
+        ) {
+          logger.warn('[initializeClient] Subagent graph node limit exceeded', {
+            agentId: memberId,
+            primaryAgentId: primaryConfig.id,
+            loadedSubagentCount: subagentGraphIds.size,
+            stagedSubagentCount: stagedGraphIds.size,
+            maxSubagentGraphNodes: MAX_SUBAGENT_GRAPH_NODES,
+          });
+          isComplete = false;
+          break;
+        }
+        const memberConfig = await loadAgentById(memberId);
+        if (!memberConfig) {
+          isComplete = false;
+          break;
+        }
+        stagedGraphIds.add(memberConfig.id ?? memberId);
+        memberConfigs.push(memberConfig);
+        if (!edgeAgentIds.has(memberId)) {
+          stagedPureSubagentIds.add(memberId);
+        }
+      }
+      if (!isComplete || memberConfigs.length !== definition.agent_ids?.length) {
+        for (const memberId of stagedPureSubagentIds) {
+          pureSubagentIds.add(memberId);
+        }
+        logger.warn('[initializeClient] Skipping incomplete graph subagent', {
+          parentAgentId: config.id,
+          graphType: definition.type,
+          expectedMemberCount: definition.agent_ids?.length ?? 0,
+          resolvedMemberCount: memberConfigs.length,
+        });
+        continue;
+      }
+      for (const memberId of stagedGraphIds) {
+        subagentGraphIds.add(memberId);
+      }
+      for (const memberId of stagedPureSubagentIds) {
+        pureSubagentIds.add(memberId);
+      }
+      resolvedGraphs.push({ definition, memberConfigs });
+    }
+    config.subagentGraphConfigs = resolvedGraphs;
   };
 
   const maxResolvedDepthByConfigId = new Map();
@@ -955,6 +1020,11 @@ const initializeClient = async ({
 
   await resolveSubagentTrees([primaryConfig, ...agentConfigs.values()]);
 
+  const agentContextAttachmentsByAgentId = buildAgentContextAttachmentsByAgentId([
+    primaryConfig,
+    ...agentConfigs.values(),
+  ]);
+
   /** Drop pure-subagent entries now that every reachable config has
    *  had its subagents resolved. They stay in `agentToolContexts` so
    *  their tools still execute with the right scoping. */
@@ -974,13 +1044,9 @@ const initializeClient = async ({
     for (const config of agentConfigs.values()) {
       config.subagents = undefined;
       config.subagentAgentConfigs = undefined;
+      config.subagentGraphConfigs = undefined;
     }
   }
-
-  const agentContextAttachmentsByAgentId = buildAgentContextAttachmentsByAgentId([
-    primaryConfig,
-    ...agentConfigs.values(),
-  ]);
 
   let endpointConfig = appConfig.endpoints?.[primaryConfig.endpoint];
   if (!isAgentsEndpoint(primaryConfig.endpoint) && !endpointConfig) {

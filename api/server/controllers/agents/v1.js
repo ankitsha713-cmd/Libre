@@ -174,8 +174,30 @@ const validateEdgeAgentReferences = async (
 };
 
 /**
- * Validates `subagents.agent_ids` more strictly than edges: both
- * missing AND unauthorized ids are errors. `subagents.agent_ids`
+ * Collects every saved agent referenced by a spawn target. Graph edge
+ * endpoints are included defensively even though request validation requires
+ * them to be declared in the graph's `agent_ids` list.
+ * @param {import('librechat-data-provider').AgentSubagentsConfig | undefined} subagents
+ * @returns {string[]}
+ */
+const collectSubagentAgentIds = (subagents) => {
+  const ids = new Set(subagents?.agent_ids ?? []);
+  for (const graph of subagents?.graphs ?? []) {
+    for (const agentId of graph.agent_ids ?? []) {
+      ids.add(agentId);
+    }
+    for (const edge of graph.edges ?? []) {
+      for (const agentId of collectEdgeAgentIds([edge])) {
+        ids.add(agentId);
+      }
+    }
+  }
+  return [...ids];
+};
+
+/**
+ * Validates saved-agent spawn targets more strictly than top-level edges: both
+ * missing AND unauthorized ids are errors. Spawn targets
  * can't self-reference (subagents spawn *other* agents), so a
  * missing id is always a typo or a reference to a deleted agent —
  * `initializeClient` would silently drop it at runtime, leaving the
@@ -184,7 +206,7 @@ const validateEdgeAgentReferences = async (
  * appropriate status.
  */
 const validateSubagentReferences = (subagents, userId, userRole) =>
-  classifyAgentReferences(subagents?.agent_ids ?? [], userId, userRole);
+  classifyAgentReferences(collectSubagentAgentIds(subagents), userId, userRole);
 
 /**
  * Returns true when the agents-endpoint `subagents` capability is
@@ -457,7 +479,7 @@ const createAgentHandler = async (req, res) => {
     if (
       isSubagentsCapabilityEnabled(req) &&
       agentData.subagents?.enabled === true &&
-      agentData.subagents?.agent_ids?.length
+      collectSubagentAgentIds(agentData.subagents).length > 0
     ) {
       const { missing, unauthorized } = await validateSubagentReferences(
         agentData.subagents,
@@ -725,7 +747,7 @@ const updateAgentHandler = async (req, res) => {
     if (
       isSubagentsCapabilityEnabled(req) &&
       updateData.subagents?.enabled === true &&
-      updateData.subagents?.agent_ids?.length
+      collectSubagentAgentIds(updateData.subagents).length > 0
     ) {
       const { id: userId, role: userRole } = req.user;
       const { missing, unauthorized } = await validateSubagentReferences(
